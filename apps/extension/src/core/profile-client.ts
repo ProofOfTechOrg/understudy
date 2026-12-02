@@ -205,7 +205,11 @@ export class ProfileClient {
     return this.config.deviceCredential;
   }
 
-  async pairingTransitionPersisted(expected: ProfileConfig): Promise<boolean> {
+  stagedServiceOrigin(): string | null {
+    return this.stagedConfig?.serviceOrigin ?? null;
+  }
+
+  async persistedPairingTransition(expected: ProfileConfig): Promise<"active" | "staged" | null> {
     await this.ensureInitialized();
     await this.configWriteTail;
     const stored = await browser.storage.local.get([
@@ -213,15 +217,15 @@ export class ProfileClient {
       STAGED_CONFIG_KEY,
       CREDENTIAL_REVOKED_KEY,
     ]);
-    if (
-      stored[STAGED_CONFIG_KEY] !== null &&
-      stored[STAGED_CONFIG_KEY] !== undefined
-    ) {
-      return false;
-    }
-    let active: ProfileConfig;
+    const staged = stored[STAGED_CONFIG_KEY];
     try {
-      active = normalizeProfileConfig({
+      const normalized = normalizeProfileConfig(expected);
+      if (staged !== null && staged !== undefined) {
+        return sameProfileConfig(normalizeProfileConfig(staged), normalized)
+          ? "staged"
+          : null;
+      }
+      const active = normalizeProfileConfig({
         serviceOrigin: stored.serviceOrigin,
         unattendedEnabled: stored.unattendedEnabled,
         deviceId: stored.deviceId,
@@ -229,13 +233,12 @@ export class ProfileClient {
         originPolicy: stored.originPolicy,
         policyVersion: stored.policyVersion,
       });
+      return stored[CREDENTIAL_REVOKED_KEY] !== true && samePairingAuthority(active, normalized)
+        ? "active"
+        : null;
     } catch {
-      return false;
+      return null;
     }
-    return (
-      stored[CREDENTIAL_REVOKED_KEY] !== true &&
-      samePairingAuthority(active, normalizeProfileConfig(expected))
-    );
   }
 
   configure(config: ProfileConfig): Promise<void> {
@@ -336,7 +339,8 @@ export class ProfileClient {
       (current.unattendedEnabled ||
         this.sessions.assignments().length > 0 ||
         this.sessions.closureOutbox().length > 0 ||
-        this.sessions.vacatedLeases().length > 0);
+        this.sessions.vacatedLeases().length > 0 ||
+        this.sessions.pendingCleanup());
 
     if (current !== null && rotatesCurrentDevice) {
       if (
@@ -1102,7 +1106,8 @@ export class ProfileClient {
       current.unattendedEnabled ||
       this.sessions.assignments().length > 0 ||
       this.sessions.closureOutbox().length > 0 ||
-      this.sessions.vacatedLeases().length > 0;
+      this.sessions.vacatedLeases().length > 0 ||
+      this.sessions.pendingCleanup();
     return ownsOldWork ? "release" : null;
   }
 

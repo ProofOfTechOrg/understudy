@@ -160,25 +160,30 @@ export class PairingClaimCoordinator {
       if (stored === null || !samePairingClaim(stored.active, expected)) {
         return false;
       }
-      if (stored.queued === null) {
-        await this.storage.remove(PAIRING_CLAIM_KEY);
-      } else {
-        await putPairingState(this.storage, {
-          active: {
-            ...stored.queued,
-            previousCredential: undefined,
-            phase: "preparing",
-          },
-          queued: null,
-          stopRequested: false,
-        });
-      }
+      await this.finishActive(stored);
       return true;
     });
   }
 
   reject(expected: PairingClaim): Promise<boolean> {
     return this.complete(expected);
+  }
+
+  rejectBeforeDifferentService(expected: PairingClaim): Promise<boolean> {
+    return this.exclusive(async () => {
+      const stored = await loadPairingState(this.storage);
+      if (
+        stored === null ||
+        stored.active.phase !== "dispatched" ||
+        !samePairingClaim(stored.active, expected) ||
+        stored.queued === null ||
+        stored.queued.serviceOrigin === expected.serviceOrigin
+      ) {
+        return false;
+      }
+      await this.finishActive(stored);
+      return true;
+    });
   }
 
   cancel(): Promise<void> {
@@ -194,6 +199,22 @@ export class PairingClaimCoordinator {
         stopRequested: true,
       });
     });
+  }
+
+  private async finishActive(stored: PairingIntentState): Promise<void> {
+    if (stored.queued === null) {
+      await this.storage.remove(PAIRING_CLAIM_KEY);
+    } else {
+      await putPairingState(this.storage, {
+        active: {
+          ...stored.queued,
+          previousCredential: undefined,
+          phase: "preparing",
+        },
+        queued: null,
+        stopRequested: false,
+      });
+    }
   }
 
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {

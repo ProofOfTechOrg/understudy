@@ -15,4 +15,11 @@ export function isServiceOrigin(value: unknown): value is string {
 }
 
 export const DASHBOARD_URL = `${SERVICE_ORIGIN}/dashboard`;
+export const PAIRING_PAGE_PATH = "/dashboard/pair";
 export const PRIVACY_URL = `${SERVICE_ORIGIN}/privacy`;
+
+export function pairingManagementUrl(serviceOrigin: string): string {
+  return serviceOrigin !== SERVICE_ORIGIN && isServiceOrigin(serviceOrigin)
+    ? `${serviceOrigin}${PAIRING_PAGE_PATH}`
+    : `${serviceOrigin}/dashboard`;
+}

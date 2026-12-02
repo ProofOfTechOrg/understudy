@@ -45,13 +45,19 @@ export interface StopAllMsg {
   type: "stopAll";
 }
 
+export interface PairingDecisionMsg {
+  type: "confirmPairing" | "cancelPairing";
+  confirmationId: string;
+}
+
 export type PanelMsg =
   | GetStateMsg
   | AttachMsg
   | DetachMsg
   | SetWsUrlMsg
   | ConfigureProfileMsg
-  | StopAllMsg;
+  | StopAllMsg
+  | PairingDecisionMsg;
 
 export type PairingPhase = "pairing" | "success" | "error";
 
@@ -70,6 +76,13 @@ export type ProfileBlockReason =
 export interface PairingState {
   phase: PairingPhase;
   message?: string;
+  closingPreviousSessions?: true;
+}
+
+export interface PairingConfirmation {
+  id: string;
+  serviceHost: string;
+  replacesHost: string | null;
 }
 
 export interface StateMsg {
@@ -88,6 +101,7 @@ export interface StateMsg {
   } | null;
   /** Progress of the most recent side-panel pairing attempt, if any. */
   pairing?: PairingState;
+  pairingConfirmation?: PairingConfirmation;
   /** Why profileStatus is "error", when the client knows the reason. */
   profileStatusReason?: ProfileBlockReason;
   logs: LogEntry[];

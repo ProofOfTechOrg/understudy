@@ -674,8 +674,8 @@ describe("ProfileClient generation fencing", () => {
       }),
     );
     await expect(
-      client.pairingTransitionPersisted(replacement),
-    ).resolves.toBe(true);
+      client.persistedPairingTransition(replacement),
+    ).resolves.toBe("active");
   });
 
   it("discards a stale revoked identity before activating its fresh device", async () => {
@@ -1250,6 +1250,70 @@ describe("ProfileClient startup cleanup", () => {
       ).closedOutbox,
     ).toEqual([]);
     await vi.waitFor(() => expect(client.currentStatus()).toBe("disabled"));
+  });
+
+  it("sends an orphaned window's closure to the previous service before switching", async () => {
+    // #given
+    const closure = {
+      sessionId: "session-orphaned",
+      leaseId: "lease-orphaned",
+      leaseEpoch: 1,
+      browserEpoch: EPOCH,
+    };
+    const fixture = installBrowser({
+      local: persistedConfig({
+        ...CONFIG,
+        serviceOrigin: UNDERSTUDY_ORIGIN,
+        unattendedEnabled: false,
+      }),
+      session: {
+        "understudy:browserEpoch": EPOCH,
+        "understudy:assignments": {
+          version: 4,
+          assignments: [],
+          ownedWindows: [{ ...closure, tabId: 7, windowId: 3 }],
+          closedOutbox: [],
+          vacatedLeases: [],
+        },
+      },
+    });
+    fixture.removeWindow.mockRejectedValue(new Error("window still exists"));
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
+    await client.start();
+    expect(client.sessions.assignments()).toEqual([]);
+    expect(client.sessions.closureOutbox()).toEqual([]);
+    expect(client.sessions.ownedWindows()).toHaveLength(1);
+
+    // #when
+    const replacement = {
+      ...CONFIG,
+      serviceOrigin: SCP_ORIGIN,
+      deviceCredential: "new-credential",
+    };
+    await expect(client.configurePaired(replacement, undefined)).rejects.toThrow(
+      "paired profile configuration was superseded",
+    );
+
+    // #then
+    await expect(client.persistedPairingTransition(replacement)).resolves.toBe("staged");
+    await expect(client.persistedPairingTransition({
+      ...replacement,
+      deviceCredential: "unrelated-credential",
+    })).resolves.toBeNull();
+    expect(fixture.local.serviceOrigin).toBe(UNDERSTUDY_ORIGIN);
+    const cleanup = FakeWebSocket.instances.at(-1);
+    expect(cleanup?.url).toMatch(/^wss:\/\/understudy\.proofof\.tech\//);
+    fixture.removeWindow.mockResolvedValue(undefined);
+    cleanup?.open();
+    await vi.waitFor(() =>
+      expect(cleanup?.sent).toContainEqual({ type: "closed", ...closure }),
+    );
+    cleanup?.message({ type: "closed_ack", ...closure });
+    await vi.waitFor(() =>
+      expect(FakeWebSocket.instances.at(-1)?.url).toMatch(/^wss:\/\/browser\.nomixhq\.com\//),
+    );
+    expect(fixture.local.serviceOrigin).toBe(SCP_ORIGIN);
   });
 
   it("settles old-epoch closures before registering a new Chrome epoch", async () => {

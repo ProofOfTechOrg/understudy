@@ -34,6 +34,8 @@ semantic discovery across large pages, frames, and shadow DOM.
 4. Submit the store ZIP for that commit and record it once Chrome Web Store
    publishes it. Follow [the store submission procedure](WEBSTORE.md).
 
+Expect `master`’s Deploy run to fail at `verify:store-release` until you promote the store record to `published`.
+
 ## Verify semantic discovery
 
 1. Confirm `device_hello` advertises `semantic-elements-v1` before enabling the
