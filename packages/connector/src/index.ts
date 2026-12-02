@@ -17,7 +17,6 @@
 import { RequestContext } from "@mastra/core/request-context";
 import type { ToolExecutionContext } from "@mastra/core/tools";
 import {
-  ActionFailureReasonSchema,
   type ConnectorPolicies,
   type ConnectorRuntime,
   createConnector,
@@ -30,6 +29,7 @@ import {
 } from "@proofoftech/breakwater/connector-sdk";
 import {
   A11yNodeSchema,
+  ActionFailureReasonSchema,
   type Command,
   CommandStatusResponseSchema,
   type DialogRecord,
