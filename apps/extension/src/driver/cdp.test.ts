@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { PAGE_REQUEST_BODY_MAX_BYTES, type PageRequestWritePolicy } from "@understudy/protocol";
 import type { Protocol } from "devtools-protocol";
 import { CdpSession } from "./cdp";
+import { normalizePageString } from "./semantic/normalize";
 import type { RefRecord } from "./semantic/types";
 
 const TEST_SCOPE = "test";
@@ -311,7 +312,10 @@ describe("CdpSession keyboard dispatch", () => {
         return Promise.resolve(response);
       });
       const session = await CdpSession.create(7, TEST_SCOPE);
-      seedTestRefs(session, [[testRef(0, 1), 42]], { role: "button", name });
+      seedTestRefs(session, [[testRef(0, 1), 42]], {
+        role: "button",
+        name: normalizePageString(name),
+      });
 
       // #when
       const result = await session.click("order", testRef(0, 1));
