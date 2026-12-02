@@ -588,7 +588,13 @@ describe("write-classification sync with @understudy/protocol", () => {
 
   it("act's runtime schema gates the same set the types promise", () => {
     // #given the literal action types the act schema actually accepts
-    const gated = new Set(actInput.shape.action.options.map((option) => option.shape.type.value));
+    const gated = new Set(
+      actInput.shape.action.options.flatMap((option) =>
+        "shape" in option
+          ? [option.shape.type.value]
+          : option.options.map((member) => member.shape.type.value),
+      ),
+    );
 
     const expected = new Set<string>(WRITE_COMMAND_TYPES);
     expect(gated).toEqual(expected);
