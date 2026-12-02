@@ -339,16 +339,30 @@ const PageRequestCommandSchema = strictObject({
 });
 export type PageRequestCommand = z.infer<typeof PageRequestCommandSchema>;
 
+export interface ResolvedPageRequestUrl {
+  readonly href: string;
+  readonly origin: string;
+  readonly pathname: string;
+}
+
+interface WhatwgUrl extends ResolvedPageRequestUrl {
+  readonly protocol: string;
+  readonly searchParams: { append(name: string, value: string): void };
+}
+
+// The package compiles against ES2022 alone; every runtime it ships to (browsers, Workers, Node) provides WHATWG URL.
+const WhatwgURL = (globalThis as unknown as { URL: new (input: string, base: string) => WhatwgUrl }).URL;
+
 export function resolvePageRequestUrl(
   origin: string,
   path: string,
   query?: PageRequestCommand["query"],
-): URL | null {
+): ResolvedPageRequestUrl | null {
   if (!path.startsWith("/") || path.startsWith("//") || /[\\?#\s\p{Cc}]/u.test(path)) {
     return null;
   }
   try {
-    const url = new URL(path, origin);
+    const url = new WhatwgURL(path, origin);
     if ((url.protocol !== "https:" && url.protocol !== "http:") || url.origin !== origin) {
       return null;
     }
