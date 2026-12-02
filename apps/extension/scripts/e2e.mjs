@@ -63,7 +63,7 @@ const profileDir = path.join(testDir, "chrome-profile");
 await generateCertificate(testDir);
 const localService = await startLocalService(testDir);
 let chromeStderr = "";
-let chrome = launchChrome();
+const chrome = launchChrome();
 
 function launchChrome() {
   const child = spawn(chromePath, [
@@ -91,16 +91,12 @@ function launchChrome() {
 }
 
 let client;
-const observedEvents = [];
 try {
   const debuggerUrl = await devtoolsUrl(profileDir, chrome);
   client = await CdpClient.connect(debuggerUrl);
-  let worker = await attachWorker(client);
-  let panel = await attachExtensionPage(client, worker.url);
-  const rawPage = await attachExtensionPage(client, worker.url, "unattended-bootstrap.html");
+  const worker = await attachWorker(client);
+  const panel = await attachExtensionPage(client, worker.url);
   await client.call("Runtime.enable", {}, worker.sessionId);
-  await client.call("Network.enable", {}, worker.sessionId).catch(() => {});
-  await client.call("Network.enable", {}, panel.sessionId).catch(() => {});
 
   const loadedManifest = await evaluate(client, worker.sessionId, "chrome.runtime.getManifest()");
   assert(loadedManifest.version === "0.2.0", "loaded extension has wrong version");
@@ -109,66 +105,6 @@ try {
       JSON.stringify(["https://understudy.proofof.tech/*"]),
     "externally_connectable widened beyond the canonical dashboard origin",
   );
-
-  ({ worker, panel } = await verifyVaultSchemaCompatibility(
-    client,
-    worker,
-    panel,
-    rawPage,
-  ));
-
-  const marker = `UNDERSTUDY_E2E_${Date.now()}`;
-  const initial = await panelCommand(client, panel.sessionId, { type: "getState" },
-    "state.cardVault.revision === 0");
-  assert(initial.cardVault.aliases.length === 0, "vault was not empty in a fresh Chrome profile");
-
-  const saved = await panelCardSave(
-    client,
-    panel.sessionId,
-    {
-      alias: "e2e-card",
-      cardholderName: marker,
-      pan: "4111111111111111",
-      expiryMonth: "12",
-      expiryYear: "2099",
-      cvv: "123",
-    },
-  );
-  assert(!JSON.stringify(saved).includes(marker), "card marker escaped through extension state");
-  await panelCommand(
-    client,
-    panel.sessionId,
-    { type: "setPaymentOrigins", origins: [localService.origin] },
-    `state.cardVault.approvedOrigins.includes(${JSON.stringify(localService.origin)})`,
-  );
-
-  const beforeRestart = await inspectVault(client, panel.sessionId);
-  assert(beforeRestart.cards === 1, "encrypted record was not persisted");
-  assert(beforeRestart.keyExtractable === false, "persisted AES key is extractable");
-  assert(beforeRestart.ivBytes === 12, "persisted AES-GCM IV is not 96 bits");
-  assert(!JSON.stringify(beforeRestart).includes(marker), "card marker escaped through vault metadata");
-
-  observedEvents.push(...client.events);
-  client.close();
-  await stopChrome(chrome);
-  chromeStderr = "";
-  chrome = launchChrome();
-  client = await CdpClient.connect(await devtoolsUrl(profileDir, chrome));
-  worker = await attachWorker(client);
-  panel = await attachExtensionPage(client, worker.url);
-  await client.call("Runtime.enable", {}, worker.sessionId);
-  await client.call("Network.enable", {}, panel.sessionId).catch(() => {});
-  const restored = await panelCommand(
-    client,
-    panel.sessionId,
-    { type: "getState" },
-    "state.cardVault.aliases.includes('e2e-card')",
-  );
-  assert(restored.cardVault.approvedOrigins.includes(localService.origin),
-    "payment-origin policy did not survive extension restart");
-  const afterRestart = await inspectVault(client, panel.sessionId);
-  assert(afterRestart.cards === 1 && afterRestart.keyExtractable === false,
-    "vault key or record did not survive extension restart");
 
   await panelCommand(
     client,
@@ -190,28 +126,8 @@ try {
 
   const browser = { client, worker, panel };
   await runSemanticElements(browser, localService);
-  await runInterruptedPayment(browser, localService, marker, "before-insertion");
-  await runInterruptedPayment(browser, localService, marker, "after-insertion");
-  await runCheckpointedPayment(browser, localService, marker);
-  worker = browser.worker;
-
-  await panelCommand(
-    client,
-    panel.sessionId,
-    { type: "deleteCardVault" },
-    "state.cardVault.aliases.length === 0 && state.cardVault.approvedOrigins.length === 0",
-  );
-  const deleted = await inspectVault(client, panel.sessionId);
-  assert(deleted.cards === 0 && deleted.hasKey === false,
-    "explicit vault deletion left records or key material behind");
-
-  const leaked = [...observedEvents, ...client.events].some((event) =>
-    /^(Network\.|Runtime\.consoleAPICalled|Runtime\.exceptionThrown)/.test(event.method) &&
-    JSON.stringify(event.params).includes(marker),
-  );
-  assert(!leaked, "card marker escaped through network, console, or exception events");
   process.stdout.write(
-    "extension E2E passed: bounded semantic discovery, frame/shadow capture, deltas, vault restart, real CDP submission, worker-eviction recovery, deletion, and marker non-egress\n",
+    "extension E2E passed: bounded semantic discovery, frame/shadow capture, deltas, ref fencing, and worker-eviction recovery\n",
   );
 } catch (error) {
   if (chromeStderr.length > 0) process.stderr.write(chromeStderr);
@@ -276,14 +192,6 @@ async function startLocalService(directory) {
       }));
       return;
     }
-    if (url.pathname === "/checkout") {
-      response.writeHead(200, {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-      });
-      response.end(checkoutPage(url.searchParams.get("stage") ?? "checkpoint"));
-      return;
-    }
     if (url.pathname === "/semantic") {
       response.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
@@ -298,12 +206,6 @@ async function startLocalService(directory) {
         "cache-control": "no-store",
       });
       response.end(semanticFramePage(url.searchParams.get("kind") ?? "same"));
-      return;
-    }
-    if (url.pathname === "/signal" && request.method === "POST") {
-      emit({ kind: "signal", stage: url.searchParams.get("stage") });
-      response.writeHead(204);
-      response.end();
       return;
     }
     response.writeHead(404);
@@ -354,7 +256,6 @@ async function startLocalService(directory) {
         emit({ kind: "control_open" });
         websocket.on("message", (raw) => {
           const text = raw.toString();
-          assert(!text.includes("UNDERSTUDY_E2E_"), "card marker escaped over control WSS");
           const frame = JSON.parse(text);
           if (frame.type === "device_hello") browserEpoch = frame.browserEpoch;
           emit({ kind: "control", frame });
@@ -379,7 +280,6 @@ async function startLocalService(directory) {
       emit({ kind: "session_open", sessionId });
       websocket.on("message", (raw) => {
         const text = raw.toString();
-        assert(!text.includes("UNDERSTUDY_E2E_"), "card marker escaped over session WSS");
         emit({ kind: "session", sessionId, frame: JSON.parse(text) });
       });
       websocket.on("close", () => {
@@ -422,42 +322,13 @@ async function startLocalService(directory) {
         reject(new Error(
           `local-service event timeout after index ${after}: ${events
             .slice(after)
-            .map((event) => `${event.index}:${event.kind}:${JSON.stringify(event.frame ?? event.stage ?? "")}`)
+            .map((event) => `${event.index}:${event.kind}:${JSON.stringify(event.frame ?? "")}`)
             .join(" | ")}\n${requestedAt}`,
         ));
       }, timeoutMs);
       waiters.add(wake);
     });
   }
-}
-
-function checkoutPage(stage) {
-  const signal = stage === "before-insertion"
-    ? `for (const field of document.querySelectorAll("input")) {
-         field.addEventListener("focus", signalAndBlock, { once: true });
-       }`
-    : stage === "after-insertion"
-      ? `document.querySelector("#number").addEventListener("input", signalAndBlock, { once: true });`
-      : "";
-  return `<!doctype html>
-    <html><body>
-      <label>Name <input id="name" aria-label="Cardholder name"></label>
-      <label>Number <input id="number" aria-label="Card number"></label>
-      <label>Expiration <input id="expiry" aria-label="Expiration"></label>
-      <label>CVV <input id="cvv" aria-label="CVV"></label>
-      <button id="submit" type="button">Submit payment</button>
-      <script>
-        let signaled = false;
-        function signalAndBlock() {
-          if (signaled) return;
-          signaled = true;
-          fetch("/signal?stage=${stage}", { method: "POST", keepalive: true });
-          const until = performance.now() + 8000;
-          while (performance.now() < until) {}
-        }
-        ${signal}
-      </script>
-    </body></html>`;
 }
 
 function semanticPage(origin) {
@@ -556,7 +427,7 @@ async function provisionScenario(service, label, url) {
     commandId: `navigate-${sequence}`,
     tabId: hello.frame.tabs[0].tabId,
     url,
-  }, cursor, true);
+  }, cursor);
   await readCommand(service, scenario, {
     type: "wait",
     commandId: `wait-idle-${sequence}`,
@@ -677,7 +548,7 @@ async function runSemanticElements(browser, service) {
     type: "click",
     commandId: `semantic-click-late-${scenario.sequence}`,
     ref: lateRef,
-  }, service.cursor(), true);
+  }, service.cursor());
   assert(clickLate.frame.event.ok === true, "find/inspect/next did not preserve a usable ref");
 
   for (const query of [
@@ -717,7 +588,7 @@ async function runSemanticElements(browser, service) {
     type: "click",
     commandId: `semantic-click-updater-${scenario.sequence}`,
     ref: updater,
-  }, service.cursor(), true);
+  }, service.cursor());
   assert(updateResult.frame.event.ok === true, "custom click handler did not execute");
   await new Promise((resolve) => setTimeout(resolve, 100));
 
@@ -741,7 +612,7 @@ async function runSemanticElements(browser, service) {
     type: "click",
     commandId: `semantic-click-stale-${scenario.sequence}`,
     ref: lateRef,
-  }, service.cursor(), true);
+  }, service.cursor());
   assert(
     stale.frame.event.ok === false && stale.frame.event.reason === "stale_ref",
     "fresh semantic capture did not stale the prior ref",
@@ -764,7 +635,7 @@ async function runSemanticElements(browser, service) {
     type: "click",
     commandId: `semantic-click-replaced-${scenario.sequence}`,
     ref: replaceable,
-  }, service.cursor(), true);
+  }, service.cursor());
   assert(
     replaced.frame.event.ok === false && replaced.frame.event.reason === "target_changed",
     "a target replaced after pointer movement was not rejected as target_changed",
@@ -887,205 +758,7 @@ async function runSemanticElements(browser, service) {
   await waitForManagerIdle(browser.client, browser.panel.sessionId);
 }
 
-async function runInterruptedPayment(browser, service, marker, stage) {
-  const scenario = await preparePaymentScenario(service, stage);
-  const cursor = service.cursor();
-  sendSubmitCard(service, scenario);
-  await service.waitFor(
-    (event) => event.kind === "signal" && event.stage === stage,
-    cursor,
-  );
-  const restartCursor = service.cursor();
-  await stopExtensionWorker(browser.client, browser.worker, browser.panel.sessionId);
-  await panelCommand(browser.client, browser.panel.sessionId, { type: "getState" }, "true");
-  browser.worker = await attachWorker(browser.client);
-  await browser.client.call("Runtime.enable", {}, browser.worker.sessionId);
-  await service.waitFor(
-    (event) => event.kind === "control" && event.frame.type === "device_hello",
-    restartCursor,
-  );
-  await triggerBackstop(browser.client, browser.panel.sessionId);
-  await service.waitFor(
-    (event) =>
-      event.kind === "control" &&
-      event.frame.type === "closed" &&
-      event.frame.sessionId === scenario.sessionId,
-    restartCursor,
-  );
-  await panelCommand(
-    browser.client,
-    browser.panel.sessionId,
-    { type: "getState" },
-    "state.controlledTabs === 0",
-  );
-  await waitForManagerIdle(browser.client, browser.panel.sessionId);
-  await assertCheckoutClosed(browser.client, scenario.checkoutUrl);
-  const results = service.events.filter(
-    (event) =>
-      event.kind === "session" &&
-      event.sessionId === scenario.sessionId &&
-      event.frame.type === "command_result" &&
-      event.frame.commandId === scenario.submitCommand.commandId,
-  );
-  assert(results.length === 0, `${stage} interruption emitted a retryable payment result`);
-  const journal = await readJournal(
-    browser.client,
-    browser.panel.sessionId,
-    scenario.sessionId,
-  );
-  const record = journal.find((entry) => entry.attemptId === scenario.submitAttemptId);
-  assert(
-    record?.state === "started" || record?.state === "unknown",
-    `${stage} interruption lost its no-retry journal fence`,
-  );
-  assert(!JSON.stringify(journal).includes(marker), `${stage} journal leaked the card marker`);
-}
-
-async function runCheckpointedPayment(browser, service, marker) {
-  const scenario = await preparePaymentScenario(service, "checkpoint");
-  const cursor = service.cursor();
-  sendSubmitCard(service, scenario);
-  const result = await service.waitFor(
-    (event) =>
-      event.kind === "session" &&
-      event.sessionId === scenario.sessionId &&
-      event.frame.type === "command_result" &&
-      event.frame.commandId === scenario.submitCommand.commandId,
-    cursor,
-  );
-  assert(
-    result.frame.event.status === "outcome_unknown" &&
-      result.frame.event.reason === "submission_attempted",
-    "real CDP card submission did not return the fixed unknown-outcome result",
-  );
-  const restartCursor = service.cursor();
-  await stopExtensionWorker(browser.client, browser.worker, browser.panel.sessionId);
-  await panelCommand(browser.client, browser.panel.sessionId, { type: "getState" }, "true");
-  browser.worker = await attachWorker(browser.client);
-  await browser.client.call("Runtime.enable", {}, browser.worker.sessionId);
-  await service.waitFor(
-    (event) => event.kind === "control" && event.frame.type === "device_hello",
-    restartCursor,
-  );
-  await triggerBackstop(browser.client, browser.panel.sessionId);
-  await service.waitFor(
-    (event) =>
-      event.kind === "control" &&
-      event.frame.type === "closed" &&
-      event.frame.sessionId === scenario.sessionId,
-    restartCursor,
-  );
-  await panelCommand(
-    browser.client,
-    browser.panel.sessionId,
-    { type: "getState" },
-    "state.controlledTabs === 0",
-  );
-  await waitForManagerIdle(browser.client, browser.panel.sessionId);
-  await assertCheckoutClosed(browser.client, scenario.checkoutUrl);
-  const journal = await readJournal(
-    browser.client,
-    browser.panel.sessionId,
-    scenario.sessionId,
-  );
-  const record = journal.find((entry) => entry.attemptId === scenario.submitAttemptId);
-  assert(record?.state === "completed_unacked", "checkpointed fixed result was not durable");
-  assert(record.event?.status === "outcome_unknown", "durable result changed after worker eviction");
-  assert(!JSON.stringify(journal).includes(marker), "checkpointed journal leaked the card marker");
-  const results = service.events.filter(
-    (event) =>
-      event.kind === "session" &&
-      event.sessionId === scenario.sessionId &&
-      event.frame.type === "command_result" &&
-      event.frame.commandId === scenario.submitCommand.commandId,
-  );
-  assert(results.length === 1, "checkpointed card submission was automatically retried or replayed");
-}
-
-async function preparePaymentScenario(service, stage) {
-  const checkoutUrl = `${service.origin}/checkout?stage=${encodeURIComponent(stage)}`;
-  const { scenario } = await provisionScenario(
-    service,
-    `payment-${stage}`,
-    checkoutUrl,
-  );
-  scenario.checkoutUrl = checkoutUrl;
-  const sequence = scenario.sequence;
-  const cursor = service.cursor();
-  const snapshotAttemptId = `snapshot-attempt-${sequence}`;
-  const snapshotCommandId = `snapshot-${sequence}`;
-  service.sendSession(scenario.sessionId, {
-    type: "command",
-    ...commandFence(scenario, snapshotAttemptId),
-    command: {
-      type: "capture_elements",
-      commandId: snapshotCommandId,
-      scope: "document",
-      view: "all",
-      limit: 80,
-      changesOnly: false,
-    },
-  });
-  const snapshot = await service.waitFor(
-    (event) =>
-      event.kind === "session" &&
-      event.sessionId === scenario.sessionId &&
-      event.frame.type === "command_result" &&
-      event.frame.commandId === snapshotCommandId,
-    cursor,
-  );
-  const semanticSnapshot = requireElementsResult(snapshot, "snapshot");
-  const refs = {};
-  for (const name of ["Expiration", "Cardholder name", "Card number", "CVV", "Submit payment"]) {
-    const requiredAction = name === "Submit payment" ? "click" : "type";
-    const element = semanticSnapshot.elements.find(
-      (candidate) => candidate.name === name && candidate.actions.includes(requiredAction),
-    );
-    assert(
-      typeof element?.ref === "string",
-      `snapshot did not expose an actionable ${name}`,
-    );
-    refs[name] = element.ref;
-  }
-  scenario.submitAttemptId = `submit-attempt-${sequence}`;
-  scenario.submitCommand = {
-    type: "submit_card",
-    commandId: `submit-${sequence}`,
-    cardAlias: "e2e-card",
-    numberRef: refs["Card number"],
-    expiry: { kind: "combined", ref: refs.Expiration },
-    cvvRef: refs.CVV,
-    cardholderNameRef: refs["Cardholder name"],
-    submitRef: refs["Submit payment"],
-  };
-  const prepareCursor = service.cursor();
-  service.sendSession(scenario.sessionId, {
-    type: "write_prepare",
-    ...commandFence(scenario, scenario.submitAttemptId),
-    commandId: scenario.submitCommand.commandId,
-    commandType: "submit_card",
-    requestFingerprint: "b".repeat(64),
-  });
-  await service.waitFor(
-    (event) =>
-      event.kind === "session" &&
-      event.sessionId === scenario.sessionId &&
-      event.frame.type === "write_ready" &&
-      event.frame.attemptId === scenario.submitAttemptId,
-    prepareCursor,
-  );
-  return scenario;
-}
-
-function sendSubmitCard(service, scenario) {
-  service.sendSession(scenario.sessionId, {
-    type: "write_grant",
-    ...commandFence(scenario, scenario.submitAttemptId),
-    command: scenario.submitCommand,
-  });
-}
-
-async function writeCommand(service, scenario, command, after, acknowledge) {
+async function writeCommand(service, scenario, command, after) {
   const attemptId = `${command.commandId}-attempt`;
   const fingerprint = "a".repeat(64);
   service.sendSession(scenario.sessionId, {
@@ -1116,13 +789,11 @@ async function writeCommand(service, scenario, command, after, acknowledge) {
       event.frame.commandId === command.commandId,
     ready.index + 1,
   );
-  if (acknowledge) {
-    service.sendSession(scenario.sessionId, {
-      type: "result_ack",
-      attemptId,
-      commandId: command.commandId,
-    });
-  }
+  service.sendSession(scenario.sessionId, {
+    type: "result_ack",
+    attemptId,
+    commandId: command.commandId,
+  });
   return result;
 }
 
@@ -1171,15 +842,6 @@ async function waitForCdpEvent(client, predicate) {
   throw new Error("expected CDP event did not arrive");
 }
 
-function readJournal(client, sessionId, controlledSessionId) {
-  const key = `understudy:journal:${controlledSessionId}`;
-  return evaluate(
-    client,
-    sessionId,
-    `chrome.storage.session.get(${JSON.stringify(key)}).then((value) => value[${JSON.stringify(key)}] ?? [])`,
-  );
-}
-
 async function waitForManagerIdle(client, sessionId) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const state = await evaluate(
@@ -1199,23 +861,6 @@ async function waitForManagerIdle(client, sessionId) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error("extension session manager did not converge to an idle inventory");
-}
-
-async function triggerBackstop(client, sessionId) {
-  await evaluate(
-    client,
-    sessionId,
-    `chrome.alarms.create("ws-backstop", { when: Date.now() + 50 })`,
-  );
-}
-
-async function assertCheckoutClosed(client, checkoutUrl) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const { targetInfos } = await client.call("Target.getTargets");
-    if (!targetInfos.some((target) => target.url === checkoutUrl)) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`owned checkout target remained open: ${checkoutUrl}`);
 }
 
 async function stopChrome(child) {
@@ -1319,9 +964,9 @@ async function attachWorker(client) {
   );
 }
 
-async function attachExtensionPage(client, workerUrl, document = "sidepanel.html") {
+async function attachExtensionPage(client, workerUrl) {
   const extensionUrl = new URL(workerUrl);
-  const pageUrl = `${extensionUrl.protocol}//${extensionUrl.host}/${document}`;
+  const pageUrl = `${extensionUrl.protocol}//${extensionUrl.host}/sidepanel.html`;
   const { targetId } = await client.call("Target.createTarget", { url: pageUrl });
   const { sessionId } = await client.call("Target.attachToTarget", {
     targetId,
@@ -1336,169 +981,6 @@ async function attachExtensionPage(client, workerUrl, document = "sidepanel.html
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error("extension side panel did not load");
-}
-
-async function verifyVaultSchemaCompatibility(client, worker, panel, rawPage) {
-  await client.call("Target.closeTarget", { targetId: panel.targetId });
-  await stopExtensionWorker(client, worker, rawPage.sessionId);
-  await seedVersionOneVault(client, rawPage.sessionId);
-
-  panel = await attachExtensionPage(client, worker.url);
-  worker = await attachWorker(client);
-  const migratedState = await panelCommand(
-    client,
-    panel.sessionId,
-    { type: "getState" },
-    "state.cardVault.aliases.includes('legacy-card')",
-  );
-  assert(
-    migratedState.cardVault.approvedOrigins.includes("https://legacy.example"),
-    "version-1 payment origins were not preserved during migration",
-  );
-  const migrated = await inspectVault(client, rawPage.sessionId);
-  assert(migrated.databaseVersion === 2, "version-1 vault did not upgrade to version 2");
-  assert(migrated.metadataVersion === 2, "vault migration did not persist schema metadata");
-  assert(migrated.cards === 1 && migrated.hasKey, "vault migration lost a card or key");
-
-  await panelCommand(
-    client,
-    panel.sessionId,
-    { type: "deleteCardVault" },
-    "state.cardVault.aliases.length === 0 && state.cardVault.approvedOrigins.length === 0",
-  );
-
-  await client.call("Target.closeTarget", { targetId: panel.targetId });
-  await stopExtensionWorker(client, worker, rawPage.sessionId);
-  await seedFutureVault(client, rawPage.sessionId);
-
-  panel = await attachExtensionPage(client, worker.url);
-  worker = await attachWorker(client);
-  const futureState = await panelCommand(
-    client,
-    panel.sessionId,
-    { type: "getState" },
-    "typeof state.cardVault.error === 'string'",
-  );
-  assert(futureState.cardVault.aliases.length === 0, "future vault schema was exposed");
-  const future = await inspectVaultVersion(client, rawPage.sessionId);
-  assert(
-    future.databaseVersion === 3 && future.metadataVersion === 3,
-    "opening a future vault schema modified or downgraded it",
-  );
-
-  await client.call("Target.closeTarget", { targetId: panel.targetId });
-  await stopExtensionWorker(client, worker, rawPage.sessionId);
-  await deleteVaultDatabase(client, rawPage.sessionId);
-  panel = await attachExtensionPage(client, worker.url);
-  worker = await attachWorker(client);
-  await panelCommand(
-    client,
-    panel.sessionId,
-    { type: "getState" },
-    "state.cardVault.aliases.length === 0 && state.cardVault.error === undefined",
-  );
-  return { worker, panel };
-}
-
-function seedVersionOneVault(client, sessionId) {
-  return evaluate(client, sessionId, `(async () => {
-    const databaseName = "understudy-payment-card-vault";
-    await new Promise((resolve, reject) => {
-      const request = indexedDB.deleteDatabase(databaseName);
-      request.onerror = () => reject(request.error);
-      request.onblocked = () => reject(new Error("version-1 seed deletion blocked"));
-      request.onsuccess = () => resolve();
-    });
-    const key = await crypto.subtle.generateKey(
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"],
-    );
-    await new Promise((resolve, reject) => {
-      const request = indexedDB.open(databaseName, 1);
-      request.onupgradeneeded = () => {
-        const database = request.result;
-        database.createObjectStore("keys", { keyPath: "id" });
-        const cards = database.createObjectStore("cards", { keyPath: "id" });
-        cards.createIndex("alias", "alias", { unique: true });
-        database.createObjectStore("settings", { keyPath: "id" });
-      };
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => {
-        const database = request.result;
-        const transaction = database.transaction(["keys", "cards", "settings"], "readwrite");
-        transaction.objectStore("keys").put({ id: "payment-card-key", key });
-        transaction.objectStore("cards").put({
-          id: "00000000-0000-4000-8000-0000000000a1",
-          alias: "legacy-card",
-          schemaVersion: 1,
-          purpose: "payment-card",
-          iv: new Uint8Array(12).buffer,
-          ciphertext: new Uint8Array(17).buffer,
-        });
-        transaction.objectStore("settings").put({
-          id: "payment-origins",
-          origins: ["https://legacy.example"],
-        });
-        transaction.onerror = () => reject(transaction.error);
-        transaction.oncomplete = () => { database.close(); resolve(); };
-      };
-    });
-    return true;
-  })()`);
-}
-
-function seedFutureVault(client, sessionId) {
-  return evaluate(client, sessionId, `(async () => {
-    const databaseName = "understudy-payment-card-vault";
-    await new Promise((resolve, reject) => {
-      const request = indexedDB.deleteDatabase(databaseName);
-      request.onerror = () => reject(request.error);
-      request.onblocked = () => reject(new Error("future-schema seed deletion blocked"));
-      request.onsuccess = () => resolve();
-    });
-    await new Promise((resolve, reject) => {
-      const request = indexedDB.open(databaseName, 3);
-      request.onupgradeneeded = () => {
-        const database = request.result;
-        database.createObjectStore("keys", { keyPath: "id" });
-        const cards = database.createObjectStore("cards", { keyPath: "id" });
-        cards.createIndex("alias", "alias", { unique: true });
-        database.createObjectStore("settings", { keyPath: "id" });
-        const metadata = database.createObjectStore("metadata", { keyPath: "id" });
-        metadata.put({ id: "schema", version: 3 });
-      };
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => { request.result.close(); resolve(); };
-    });
-    return true;
-  })()`);
-}
-
-function deleteVaultDatabase(client, sessionId) {
-  return evaluate(client, sessionId, `new Promise((resolve, reject) => {
-    const request = indexedDB.deleteDatabase("understudy-payment-card-vault");
-    request.onerror = () => reject(request.error);
-    request.onblocked = () => reject(new Error("vault deletion blocked"));
-    request.onsuccess = () => resolve(true);
-  })`);
-}
-
-function inspectVaultVersion(client, sessionId) {
-  return evaluate(client, sessionId, `new Promise((resolve, reject) => {
-    const request = indexedDB.open("understudy-payment-card-vault");
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => {
-      const database = request.result;
-      const transaction = database.transaction("metadata", "readonly");
-      const metadata = transaction.objectStore("metadata").get("schema");
-      transaction.onerror = () => reject(transaction.error);
-      transaction.oncomplete = () => {
-        resolve({ databaseVersion: database.version, metadataVersion: metadata.result?.version });
-        database.close();
-      };
-    };
-  })`);
 }
 
 async function evaluate(client, sessionId, expression) {
@@ -1527,70 +1009,6 @@ function panelCommand(client, sessionId, message, condition) {
       }
     });
     port.postMessage(${JSON.stringify(message)});
-  })`);
-}
-
-function panelCardSave(client, sessionId, card) {
-  const requestId = `e2e-save-${Date.now()}`;
-  return evaluate(client, sessionId, `new Promise((resolve, reject) => {
-    const port = chrome.runtime.connect({name: "panel"});
-    const timer = setTimeout(() => { port.disconnect(); reject(new Error("card save timeout")); }, 10000);
-    let savedState;
-    let acknowledged = false;
-    const finish = () => {
-      if (savedState === undefined || !acknowledged) return;
-      clearTimeout(timer);
-      port.disconnect();
-      resolve(savedState);
-    };
-    port.onMessage.addListener((message) => {
-      if (message?.type === "state" && message.cardVault.aliases.includes(${JSON.stringify(card.alias)})) {
-        savedState = message;
-        finish();
-      }
-      if (message?.type === "cardVaultSaveResult" && message.requestId === ${JSON.stringify(requestId)}) {
-        if (!message.ok) {
-          clearTimeout(timer);
-          port.disconnect();
-          reject(new Error(message.error));
-          return;
-        }
-        acknowledged = true;
-        finish();
-      }
-    });
-    port.postMessage(${JSON.stringify({ type: "saveCard", requestId, card })});
-  })`);
-}
-
-function inspectVault(client, sessionId) {
-  return evaluate(client, sessionId, `new Promise((resolve, reject) => {
-    const request = indexedDB.open("understudy-payment-card-vault", 2);
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => {
-      const database = request.result;
-      const transaction = database.transaction(["keys", "cards", "metadata"], "readonly");
-      const keyRequest = transaction.objectStore("keys").get("payment-card-key");
-      const cardsRequest = transaction.objectStore("cards").getAll();
-      const metadataRequest = transaction.objectStore("metadata").get("schema");
-      transaction.onerror = () => reject(transaction.error);
-      transaction.oncomplete = () => {
-        const cards = cardsRequest.result;
-        resolve({
-          databaseVersion: database.version,
-          metadataVersion: metadataRequest.result?.version,
-          hasKey: keyRequest.result?.key instanceof CryptoKey,
-          keyExtractable: keyRequest.result?.key?.extractable ?? null,
-          cards: cards.length,
-          ivBytes: cards[0]?.iv?.byteLength ?? null,
-          envelopes: cards.map(({id, alias, schemaVersion, purpose, iv, ciphertext}) => ({
-            id, alias, schemaVersion, purpose, ivBytes: iv.byteLength,
-            ciphertextBytes: ciphertext.byteLength,
-          })),
-        });
-        database.close();
-      };
-    };
   })`);
 }
 

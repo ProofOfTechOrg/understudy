@@ -17,7 +17,7 @@ The backend is a Hono Cloudflare Worker with Durable Objects for accounts, devic
 | `src/auth.ts` | Caller authentication, HMAC session ownership, `udt_v2` device credentials, and connect tickets | Changing credentials, session ownership, or WebSocket tickets |
 | `src/dashboard/app.ts` | Sign-in, CSRF, direct pairing, policy, browser-bound tokens, OAuth grants, and revocation | Changing dashboard actions, authentication, policy, or consent |
 | `src/dashboard/pages.ts` | Nonce-bearing dashboard, consent, privacy, and onboarding HTML | Changing dashboard rendering, content security policy, or onboarding copy |
-| `src/mcp/tools.ts` | Protocol-3 browser tools and fixed local-card contracts | Adding or changing MCP tools, schemas, or tool guidance |
+| `src/mcp/tools.ts` | Protocol-3 browser tools | Adding or changing MCP tools, schemas, or tool guidance |
 | `src/mcp/props.ts` | Current OAuth/token props: device, auth epoch, and contract version | Changing MCP credential claims or connection state |
 | `src/mcp/static-auth.ts` | `usk_v2` request authentication with current device/epoch validation | Changing static MCP authentication or revocation behavior |
 | `src/validation.ts` | Bounded strict input and exact-origin canonicalization | Adding request validation or changing origin handling |

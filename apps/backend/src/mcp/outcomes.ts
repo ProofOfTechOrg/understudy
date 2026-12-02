@@ -332,47 +332,6 @@ function mapTerminalEvent(
         },
       };
     }
-    case "cards_result": {
-      const result = textResult(
-        `Local card aliases: ${event.aliases.length === 0 ? "(none)" : event.aliases.join(", ")}.\n` +
-          `Locally approved payment origins: ${
-            event.approvedOrigins.length === 0
-              ? "(none)"
-              : event.approvedOrigins.join(", ")
-          }. Card values and masked card data remain inside the extension.`,
-      );
-      return {
-        ...result,
-        structuredContent: {
-          source: "understudy",
-          result: {
-            aliases: event.aliases,
-            approvedOrigins: event.approvedOrigins,
-          },
-        },
-      };
-    }
-    case "card_submission_result": {
-      const result =
-        event.status === "not_started"
-          ? errorResult(
-              `Card submission did not start (${event.reason}). Take a new browser_snapshot before retrying.`,
-              event.reason,
-            )
-          : errorResult(
-              `OUTCOME UNKNOWN (${event.reason}): card data may have been submitted. ` +
-                "Do not retry automatically. Open a fresh session to inspect a receipt or status page.",
-              event.reason,
-            );
-      return {
-        ...result,
-        structuredContent: {
-          source: "understudy",
-          error: { reason: event.reason, retryable: false },
-          result: { status: event.status },
-        },
-      };
-    }
     default:
       return textResult(`Completed with a ${event.type} event.`);
   }

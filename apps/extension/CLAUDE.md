@@ -3,8 +3,7 @@
 ## Overview
 
 WXT + React MV3 extension driving protocol-3 commands into attended tabs and
-extension-owned unattended windows through `chrome.debugger` CDP. The same
-extension owns the local encrypted payment-card vault.
+extension-owned unattended windows through `chrome.debugger` CDP.
 
 ## Index
 
@@ -16,7 +15,7 @@ extension owns the local encrypted payment-card vault.
 | `wxt.config.ts` | WXT config: `srcDir`, React module, `@understudy/protocol` source alias, manifest (`minimum_chrome_version`, permissions) | Changing manifest permissions, resolving protocol from source vs dist |
 | `tsconfig.json` | TS project config (extends WXT-generated `.wxt/tsconfig.json`) | Adjusting compiler options |
 | `scripts/stub-server.mjs` | Throwaway M2 WS peer: validates every Event with real protocol schemas, sends Commands from stdin | Driving/debugging the extension over the real WS wire |
-| `scripts/e2e.mjs` | Local-Chrome store-build test for semantic capture, frame/shadow traversal, ref fencing, local-vault persistence, and marker non-egress | Changing semantic discovery, the vault boundary, service-worker restart behavior, or the store manifest |
+| `scripts/e2e.mjs` | Local-Chrome store-build test for semantic capture, frame/shadow traversal, ref fencing, and worker-eviction recovery | Changing semantic discovery, service-worker restart behavior, or the store manifest |
 | `scripts/store-release.mjs` | Published store-artifact recorder and normalized-content deployment gate | Building, submitting, recording, or promoting a store release |
 | `scripts/verify-build-target.mjs` | Staging manifest authority and pinned-ID verifier | Changing staging mode, origin, permissions, or key |
 | `src/events.ts` | `errorMessage`, `actionError`: shared error-to-`action_result` helpers | Adding an executor that can fail |
@@ -56,20 +55,15 @@ extension owns the local encrypted payment-card vault.
 | `src/core/startup-gate.test.ts` | Unit tests for startup coalescing, downstream blocking, and retry | Verifying store startup gating |
 | `src/core/router.ts` | `routeCommand`: dispatches a parsed `Command` to a `CdpSession` executor or tab handler | Adding a new protocol Command type |
 | `src/core/router.test.ts` | Unit tests for `routeCommand` (one Event per Command, error paths) | Verifying command routing |
-| `src/core/session-manager.ts` | Unattended assignment lifecycle, owned-window registry, cleanup outboxes, policy reconciliation, and payment sensitive-mode teardown | Changing physical-window ownership or unattended convergence |
-| `src/core/session-runtime.ts` | Per-lease protocol-3 runtime, ref fencing, card-list/submit handlers, and fixed-result sensitive execution | Changing unattended commands or payment submission |
+| `src/core/session-manager.ts` | Unattended assignment lifecycle, owned-window registry, cleanup outboxes, and policy reconciliation | Changing physical-window ownership or unattended convergence |
+| `src/core/session-runtime.ts` | Per-lease protocol-3 runtime and ref fencing | Changing unattended commands |
 | `src/core/profile-client.ts` | Device-control connection, durable alarm reconnect, full inventory reconciliation, policy ack, and session adoption | Changing hosted-profile control-plane behavior |
-| `src/core/write-journal.ts` | Durable write handshake state containing only scrubbed action results or fixed payment result enums | Changing crash/retry semantics for writes |
+| `src/core/write-journal.ts` | Durable write handshake state and scrubbed action results | Changing crash/retry semantics for writes |
 | `src/core/dedupe.ts` | `WriteDedupe`: `claim()` (execute / replay a completed write / drop an in-flight duplicate) + `remember`/`release`/`clear`; idempotent-retry contract, storage.session-mirrored, cap 100 | Changing write replay/dedupe/in-flight behavior |
 | `src/core/dedupe.test.ts` | Unit tests for `WriteDedupe` (claim decisions, concurrent-claim atomicity, in-flight drop, cap, eviction survival, clear-on-session-change) | Verifying dedupe behavior |
-| `src/payment/card-validation.ts` | Alias, PAN/Luhn, future-expiration, CVV, and exact payment-origin validation | Changing card enrollment rules |
-| `src/payment/indexeddb-card-store.ts` | Extension-origin IndexedDB stores for the non-extractable AES key, encrypted records, and payment origins | Changing local persistence or migrations |
-| `src/payment/card-vault.ts` | Serialized AES-256-GCM card operations with unique IVs and record-bound AAD | Changing encryption, corruption, or key-loss behavior |
 | `src/service-origin.ts` | Build-target-specific service origin validation shared by background and pairing flows | Changing local, staging, or production service authority |
 | `src/entrypoints/background.ts` | MV3 service worker: attended and hosted WS lifecycle, external pairing, CDP ownership, write journal, wake reconciliation, alarm keepalive, and panel host | Debugging eviction/reconnect, attach/detach, pairing, or panel messaging |
 | `src/entrypoints/sidepanel/index.html` | Sidepanel HTML entry | Changing the sidepanel document shell |
 | `src/entrypoints/sidepanel/main.tsx` | React root mount for the sidepanel | Changing sidepanel bootstrap |
-| `src/entrypoints/sidepanel/App.tsx` | Pairing/hosting status, local-card enrollment/deletion, payment-origin editor, internal attended controls, and `Port` reconnect | Changing sidepanel UI or panel↔SW messaging |
-| `src/entrypoints/sidepanel/card-save.ts` | Correlated card-save requests, acknowledgements, disconnect rejection, and post-commit form reset | Changing card enrollment acknowledgement or form-clearing behavior |
-| `src/entrypoints/sidepanel/card-save.test.ts` | Card-save acknowledgement, failure, disconnect, and form-preservation tests | Verifying card enrollment UI commit behavior |
+| `src/entrypoints/sidepanel/App.tsx` | Pairing, hosting status, internal attended controls, and `Port` reconnect | Changing sidepanel UI or panel↔SW messaging |
 | `src/entrypoints/sidepanel/style.css` | Sidepanel styling | Changing sidepanel appearance |

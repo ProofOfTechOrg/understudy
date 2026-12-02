@@ -136,7 +136,13 @@ export class WriteJournal {
     if (this.records !== null) return;
     const stored = await this.storage.get(this.storageKey);
     const value = stored[this.storageKey];
-    this.records = Array.isArray(value) ? (value as WriteJournalRecord[]) : [];
+    this.records = Array.isArray(value)
+      ? (value as WriteJournalRecord[]).filter(
+          (record) =>
+            record.state !== "completed_unacked" ||
+            record.event?.type === "action_result",
+        )
+      : [];
   }
 
   private async persist(records: WriteJournalRecord[]): Promise<void> {
@@ -146,14 +152,6 @@ export class WriteJournal {
 }
 
 function journalSafeEvent(event: Event): Event {
-  if (event.type === "card_submission_result") {
-    return {
-      type: "card_submission_result",
-      commandId: event.commandId,
-      status: event.status,
-      reason: event.reason,
-    };
-  }
   if (event.type !== "action_result") throw new Error("unsupported write result");
   return {
     type: "action_result",

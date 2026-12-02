@@ -1,5 +1,3 @@
-import type { PaymentCardInput } from "./payment/card-validation";
-
 export type WsStatus = "idle" | "connecting" | "open" | "closed";
 
 export type LogLevel = "info" | "warn" | "error";
@@ -47,37 +45,13 @@ export interface StopAllMsg {
   type: "stopAll";
 }
 
-export interface SaveCardMsg {
-  type: "saveCard";
-  requestId: string;
-  card: PaymentCardInput;
-}
-
-export interface DeleteCardMsg {
-  type: "deleteCard";
-  alias: string;
-}
-
-export interface DeleteCardVaultMsg {
-  type: "deleteCardVault";
-}
-
-export interface SetPaymentOriginsMsg {
-  type: "setPaymentOrigins";
-  origins: string[];
-}
-
 export type PanelMsg =
   | GetStateMsg
   | AttachMsg
   | DetachMsg
   | SetWsUrlMsg
   | ConfigureProfileMsg
-  | StopAllMsg
-  | SaveCardMsg
-  | DeleteCardMsg
-  | DeleteCardVaultMsg
-  | SetPaymentOriginsMsg;
+  | StopAllMsg;
 
 export type PairingPhase = "pairing" | "success" | "error";
 
@@ -114,12 +88,6 @@ export interface StateMsg {
   } | null;
   /** Progress of the most recent side-panel pairing attempt, if any. */
   pairing?: PairingState;
-  cardVault: {
-    aliases: string[];
-    approvedOrigins: string[];
-    revision: number;
-    error?: string;
-  };
   /** Why profileStatus is "error", when the client knows the reason. */
   profileStatusReason?: ProfileBlockReason;
   logs: LogEntry[];
@@ -130,17 +98,4 @@ export interface LogMsg {
   entry: LogEntry;
 }
 
-export type CardVaultSaveResultMsg =
-  | {
-      type: "cardVaultSaveResult";
-      requestId: string;
-      ok: true;
-    }
-  | {
-      type: "cardVaultSaveResult";
-      requestId: string;
-      ok: false;
-      error: string;
-    };
-
-export type SwMsg = StateMsg | LogMsg | CardVaultSaveResultMsg;
+export type SwMsg = StateMsg | LogMsg;

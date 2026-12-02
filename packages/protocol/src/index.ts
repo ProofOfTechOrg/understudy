@@ -21,11 +21,6 @@ const utf8String = (maxBytes: number) =>
   });
 const IdSchema = z.string().min(1).max(128);
 export const RefSchema = z.string().min(1).max(256);
-export const CardAliasSchema = z
-  .string()
-  .min(1)
-  .max(64)
-  .regex(/^[A-Za-z0-9._-]+$/);
 const UrlStringSchema = z.string().min(1).superRefine((value, ctx) => {
   if (utf8ByteLength(value) > 8 * 1024) {
     ctx.addIssue({ code: "custom", message: "URL exceeds 8192 bytes" });
@@ -185,7 +180,6 @@ export const ElementsFailureReasonSchema = z.enum([
   "snapshot_expired",
   "cursor_expired",
   "invalid_cursor",
-  "sensitive_mode",
   "unsupported",
 ]);
 export type ElementsFailureReason = z.infer<typeof ElementsFailureReasonSchema>;
@@ -248,7 +242,6 @@ export const ActionFailureReasonSchema = z.enum([
   "stale_ref",
   "target_changed",
   "frame_changed",
-  "sensitive_mode",
   "unsupported",
   "navigation_blocked",
   "page_changed",
@@ -349,24 +342,6 @@ export const CommandSchema = z.discriminatedUnion("type", [
     text: utf8String(64 * 1024),
     submit: z.boolean().optional(),
   }),
-  strictObject({ type: z.literal("list_cards"), ...CommandBase }),
-  strictObject({
-    type: z.literal("submit_card"),
-    ...CommandBase,
-    cardAlias: CardAliasSchema,
-    numberRef: RefSchema,
-    expiry: z.discriminatedUnion("kind", [
-      strictObject({ kind: z.literal("combined"), ref: RefSchema }),
-      strictObject({
-        kind: z.literal("split"),
-        monthRef: RefSchema,
-        yearRef: RefSchema,
-      }),
-    ]),
-    cvvRef: RefSchema,
-    cardholderNameRef: RefSchema.optional(),
-    submitRef: RefSchema,
-  }),
   strictObject({
     type: z.literal("key"),
     ...CommandBase,
@@ -392,7 +367,6 @@ export const WRITE_COMMAND_TYPES = [
   "type",
   "key",
   "navigate",
-  "submit_card",
   "scroll",
   "switch_tab",
 ] as const satisfies readonly CommandType[];
@@ -407,7 +381,6 @@ export const PROTOCOL_CAPABILITIES = [
   "command-status-v3",
   "dialog-ack-v3",
   "single-owned-tab-v3",
-  "local-card-vault-v1",
   "device-policy-v1",
   "owned-window-inventory-v1",
   "semantic-elements-v1",
@@ -501,38 +474,6 @@ export const EventSchema = z.union([
   ActionResultSchema,
   ElementsResultSchema,
   strictObject({
-    type: z.literal("cards_result"),
-    ...CommandBase,
-    aliases: z.array(CardAliasSchema).max(100),
-    approvedOrigins: z.array(AllowedOriginSchema).max(32),
-  }),
-  strictObject({
-    type: z.literal("card_submission_result"),
-    ...CommandBase,
-    status: z.enum(["not_started", "outcome_unknown"]),
-    reason: z.enum([
-      "card_not_found",
-      "origin_not_approved",
-      "stale_ref",
-      "invalid_mapping",
-      "input_failed",
-      "submission_attempted",
-    ]),
-  }).superRefine((result, ctx) => {
-    const prefillReasons = new Set([
-      "card_not_found",
-      "origin_not_approved",
-      "stale_ref",
-      "invalid_mapping",
-    ]);
-    if (
-      (prefillReasons.has(result.reason) && result.status !== "not_started") ||
-      (result.reason === "submission_attempted" && result.status !== "outcome_unknown")
-    ) {
-      ctx.addIssue({ code: "custom", message: "card result status/reason mismatch" });
-    }
-  }),
-  strictObject({
     type: z.literal("page_event"),
     kind: z.enum(["navigated", "load"]),
     tabId: NonnegativeIntSchema,
@@ -553,8 +494,6 @@ const COMMAND_RESULT_EVENT_TYPES = {
   navigate: ["action_result"],
   click: ["action_result"],
   type: ["action_result"],
-  list_cards: ["cards_result"],
-  submit_card: ["card_submission_result"],
   key: ["action_result"],
   scroll: ["action_result"],
   wait: ["action_result"],

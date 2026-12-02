@@ -1,5 +1,5 @@
 /**
- * The MCP catalog: browser execution plus the extension-local card vault.
+ * The MCP catalog for browser execution.
  * resolve_ref (internal dry-run probe), switch_tab (protocol-3 no-op), and
  * snapshot mode:"dom" (extension returns unsupported) are deliberately not
  * tools, because a tool that can only fail teaches the model wrong
@@ -14,7 +14,7 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { CardAliasSchema, utf8ByteLength } from "@understudy/protocol";
+import { utf8ByteLength } from "@understudy/protocol";
 import type {
   CommandDraft,
   McpActorRef,
@@ -420,8 +420,8 @@ export function registerTools(server: McpServer, host: McpToolHost): void {
     {
       title: "Type text",
       description:
-        "Type non-sensitive text into the element behind a ref. NEVER type passwords, API keys, " +
-        "payment-card data, or other credentials with this tool.",
+        "Type non-sensitive text into the element behind a ref. Keep passwords, API keys, " +
+        "and other credentials out of this tool.",
       inputSchema: {
         ref: REF_INPUT,
         text: z.string().max(65536),
@@ -448,73 +448,6 @@ export function registerTools(server: McpServer, host: McpToolHost): void {
               ? {}
               : { idempotencyKey: args.idempotencyKey }),
           },
-        ),
-      ),
-  );
-
-  server.registerTool(
-    "browser_list_cards",
-    {
-      title: "List local payment cards",
-      description:
-        "List card aliases and exact payment origins approved inside this Chrome extension. " +
-        "Card numbers, expiry values, CVVs, and masked card data are never returned.",
-      inputSchema: {},
-      outputSchema: BROWSER_OUTPUT_SCHEMA,
-      annotations: { readOnlyHint: true },
-    },
-    () =>
-      withProps((props) =>
-        runCommand(props, "browser_list_cards", { type: "list_cards" }, {
-          write: false,
-          usesRef: false,
-        }),
-      ),
-  );
-
-  server.registerTool(
-    "browser_submit_card",
-    {
-      title: "Submit a local payment card",
-      description:
-        "Use a locally enrolled card to fill model-selected refs and invoke submitRef as one " +
-        "atomic sensitive operation. The current top-level origin must be allowed by both the " +
-        "session policy and the extension's local payment policy. Once any card byte is inserted, " +
-        "the outcome is always OUTCOME UNKNOWN and must never be retried automatically.",
-      inputSchema: {
-        cardAlias: CardAliasSchema,
-        numberRef: REF_INPUT,
-        expiry: z.discriminatedUnion("kind", [
-          z.object({ kind: z.literal("combined"), ref: REF_INPUT }).strict(),
-          z.object({
-            kind: z.literal("split"),
-            monthRef: REF_INPUT,
-            yearRef: REF_INPUT,
-          }).strict(),
-        ]),
-        cvvRef: REF_INPUT,
-        cardholderNameRef: REF_INPUT.optional(),
-        submitRef: REF_INPUT,
-      },
-      outputSchema: BROWSER_OUTPUT_SCHEMA,
-    },
-    (args) =>
-      withProps((props) =>
-        runCommand(
-          props,
-          "browser_submit_card",
-          {
-            type: "submit_card",
-            cardAlias: args.cardAlias,
-            numberRef: args.numberRef,
-            expiry: args.expiry,
-            cvvRef: args.cvvRef,
-            ...(args.cardholderNameRef === undefined
-              ? {}
-              : { cardholderNameRef: args.cardholderNameRef }),
-            submitRef: args.submitRef,
-          },
-          { write: true, usesRef: true },
         ),
       ),
   );

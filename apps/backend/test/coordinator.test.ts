@@ -191,19 +191,10 @@ describe("CfSessionCoordinator", () => {
   });
 
   it("does not log command metadata, refs, or plaintext", async () => {
-    // #given a spy on console.log and two sensitive commands
+    // #given a spy on console.log and a command with typed text
     const host = createFakeHost();
     const coordinator = new CfSessionCoordinator(host);
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const submitCard: Command = {
-      type: "submit_card",
-      commandId: "c4",
-      cardAlias: "work",
-      numberRef: "s1e2",
-      expiry: { kind: "combined", ref: "s1e3" },
-      cvvRef: "s1e4",
-      submitRef: "s1e5",
-    };
     const typeCmd: Command = {
       type: "type",
       commandId: "c5",
@@ -211,18 +202,9 @@ describe("CfSessionCoordinator", () => {
       text: "hunter2-plaintext",
     };
 
-    let second: Promise<Event> | undefined;
+    let pending: Promise<Event> | undefined;
     try {
-      // #when both commands are sent one at a time
-      const first = send(coordinator, submitCard);
-      coordinator.resolvePending({
-        type: "card_submission_result",
-        commandId: "c4",
-        status: "outcome_unknown",
-        reason: "submission_attempted",
-      });
-      await first;
-      second = send(coordinator, typeCmd);
+      pending = send(coordinator, typeCmd);
 
       // #then command execution emits no ad hoc logs. The HTTP boundary owns
       // bounded, pseudonymized command telemetry through the shared emitter.
@@ -230,7 +212,7 @@ describe("CfSessionCoordinator", () => {
     } finally {
       logSpy.mockRestore();
       coordinator.resolvePending({ type: "action_result", commandId: "c5", ok: true });
-      if (second !== undefined) await second;
+      if (pending !== undefined) await pending;
     }
   });
 

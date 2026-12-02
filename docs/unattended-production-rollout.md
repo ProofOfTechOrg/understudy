@@ -22,7 +22,7 @@ Use this table to establish the source and environment before you act:
 | pnpm | 11.5.2; the root manifest pins this version |
 | Production state last inspected | 2026-08-04 for HTTP/HTTPS health; DNS inventory remains from 2026-08-02; refresh every external value before acting |
 
-The merged stack includes the local card-vault requirements, protocol-3/card-vault implementation, guarded deployment workflow, and semantic-elements tranche. Do not split or rebase this stack onto the historical remote ref without re-running the compatibility review. Do not deploy a dirty tree or a later unreviewed commit.
+The merged stack includes protocol 3, guarded deployment, and semantic elements. Do not split or rebase this stack onto the historical remote ref without re-running the compatibility review. Do not deploy a dirty tree or a later unreviewed commit.
 
 ## Implemented release
 
@@ -35,20 +35,18 @@ The coordinated release contains these versions:
 | Extension | 0.2.0 |
 | Backend | 0.2.0 |
 
-The implementation removes the cloud vault, `fill_secret`, both MCP secret tools, legacy `usk_v1` acceptance, and OAuth grants without current device binding. It adds browser-bound authentication, direct extension pairing, versioned origin policy, suspended lease adoption, physical-window convergence, attended `idle`, provenance reporting, HSTS response headers, the extension-local payment-card vault, and bounded semantic-element capture, search, inspection, continuation, deltas, and live ref validation.
-
-No cloud-vault values migrate into the local card vault. Users must enroll cards again in the extension.
+The implementation removes the cloud vault, `fill_secret`, both MCP secret tools, legacy `usk_v1` acceptance, and OAuth grants without current device binding. It adds browser-bound authentication, direct extension pairing, versioned origin policy, suspended lease adoption, physical-window convergence, attended `idle`, provenance reporting, HSTS response headers, and bounded semantic-element capture, search, inspection, continuation, deltas, and live ref validation.
 
 ## Verified local gates
 
-These results apply to the source code in this branch. A code or configuration change invalidates the relevant result.
+These results document the integration baseline above. A code or configuration change invalidates the relevant result.
 
 | Gate | Evidence | State |
 | --- | --- | --- |
 | Unit and integration tests | 2026-08-04: 783 tests; protocol 52, connector 29, extension 307 plus 3 release integration tests, backend 383 plus 9 deployment integration tests | Passed |
 | Typecheck and build | `pnpm typecheck` and `pnpm build` after all review fixes | Passed |
 | Dependency audit | 2026-08-04: 0 critical/high; 2 moderate and 2 low transitive advisories remain | Passed release threshold |
-| Local Chrome end-to-end | Vault restart, Chrome DevTools Protocol submission, worker-eviction recovery, deletion, and synthetic-marker non-egress | Passed |
+| Local Chrome end-to-end | Semantic capture, ref validation, and worker-eviction recovery | Passed |
 | Store package | Pre-workflow `0.2.0` artifact SHA-256 `3b492a1608131088c607e5254317708165e8785c67ee73c393c40578fff9b54f` | Superseded; rebuild after the deployment changes |
 | Wrangler | Generated types current; deployment dry run completed without upload | Passed |
 | Review lanes | Independent clean-code, architecture, and quality-assurance reviews returned clean after fixes | Passed |
@@ -78,7 +76,7 @@ Complete the remaining work in this order:
 | 10 | Upgrade the Metamind canary consumer and extension | Canary host and browser access | Version inventory and healthy control connection |
 | 11 | Execute the authentication and cloud-vault hard cut | Declared maintenance window and fresh destructive confirmation | Epoch evidence, revoked credentials, deleted vault inventory, removed secrets |
 | 12 | Re-pair browsers and reconnect MCP clients | Account owners and active browser profiles | New device-bound credentials and successful `tools/list` |
-| 13 | Run canary security and lifecycle acceptance | Synthetic card only; approved test origin | Sanitized canary evidence with no marker egress |
+| 13 | Run canary security and lifecycle acceptance | Approved test origin | Sanitized canary evidence |
 | 14 | Run the post-fix network matrix | Same authority as step 1 | Recovery and lease evidence for all three cases |
 | 15 | Complete expiry, soak, and traffic ramps | Production monitoring and rollback owner | 15-minute expiry, governed proof, soak, and ramp ledgers |
 | 16 | Finish apex HTTPS and HSTS preload | DNS, TLS, Cloudflare zone, and preload submission authority | HTTPS inventory, staged headers, preload eligibility, and pending or preloaded status |
@@ -237,7 +235,6 @@ Re-pair each intended browser profile through the dashboard’s one-time externa
 For every browser:
 
 - Set its authoritative general origins and wait for the exact policy acknowledgement
-- Set payment origins locally in the extension; never copy them to the backend
 - Create API tokens only after selecting that active browser
 - Complete new OAuth consent with S256 Proof Key for Code Exchange (PKCE) and the selected browser
 - Confirm device label and revocation state in API-token and OAuth-connection lists
@@ -248,7 +245,7 @@ Exercise signed-out login, consent, cancellation, expired state, unsupported-cli
 
 ## Run canary acceptance
 
-Use a synthetic card marker and an approved test payment origin. Never use a real payment card for release acceptance.
+Use an approved test origin.
 
 The canary must pass:
 
@@ -260,18 +257,9 @@ The canary must pass:
 - Bounded semantic capture on a 10,000-element page, offscreen find,
   same-process iframe, OOPIF, shadow DOM, custom click handlers, pagination,
   deltas, worker eviction, and replaced-target rejection
-- Vault enrollment, restart persistence, key loss, corruption, deletion, exact-origin intersection, and split or combined expiry mapping
-- Pre-fill `not_started`, post-fill `outcome_unknown`, and tab closure on every sensitive completion path
 - Revoked browser, old epoch, old OAuth props, legacy token, retired route, retired command, and retired MCP-tool rejection
 
-After the first synthetic card byte enters the page, attempt every documented
-egress path: semantic capture, legacy accessibility capture, screenshot,
-dialogs, URL and title, tab metadata, console, exception, network capture,
-runtime evaluation, clipboard, download, crash report, WebSocket frame,
-command journal, analytics, and logs. The marker may appear only inside the
-executor and approved page.
-
-Stop on any marker egress, page-derived sensitive result, automatic retry after insertion, duplicate window or lease, stale detach acceptance, or credential surviving device revocation.
+Stop on any duplicate window or lease, stale detach acceptance, or credential surviving device revocation.
 
 ## Run post-fix network and soak acceptance
 
@@ -348,12 +336,10 @@ Close the handoff only after the operator records:
 
 ## Stop and rollback safely
 
-Stop the rollout on any credential surviving revocation, policy widening before acknowledgement, duplicate lease or window, card marker outside the local executor and approved page, non-fixed sensitive result, unmatched health SHA, failed HSTS probe, or substantive review finding.
+Stop the rollout on any credential surviving revocation, policy widening before acknowledgement, duplicate lease or window, unmatched health SHA, failed HSTS probe, or substantive review finding.
 
 Rollback must not restore `fill_secret`, cloud-vault routes, `usk_v1`, pre-cutover OAuth props, or a secondary credential-bearing origin. Disable new leases, terminalize or suspend active assignments with exact fences, preserve external evidence, and fix the failing release layer.
 
 ## Keep deferred features out of this release
 
-`DEFERRED.md` records a future API-credential vault. It requires separate records, reviewed service adapters, and its own security review. It is not a protocol-3 release blocker and must not reuse the card-vault plaintext interfaces.
-
-The card-vault requirements record that persisted card verification values conflict with PCI SSC FAQ 1574. This handoff makes no compliance determination and adds no QSA or counsel rollout gate.
+`DEFERRED.md` records a future API-credential vault. It requires separate records, reviewed service adapters, and its own security review. Protocol 3 can ship independently of that feature.

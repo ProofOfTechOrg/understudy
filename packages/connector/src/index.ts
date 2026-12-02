@@ -161,18 +161,6 @@ export const observeOutput = z.object({
 }).strict();
 export type ObserveOutput = z.infer<typeof observeOutput>;
 
-// Write actions deliberately EXCLUDE secret and payment-card entry.
-// Non-secret type.text (a search query, a name) remains auditable, and a
-// breakwater piiSecrets policy can reject high-entropy strings at the agent
-// boundary. Card submission uses the extension-local vault contract.
-//
-// This union is the public non-payment write class:
-// click/type/navigate/key/scroll/switch_tab. Payment-card submission is
-// available only through the extension-local MCP contract. Since
-// the protocol reclassified scroll/switch_tab as writes (they are user-visible
-// side effects), there is no longer any divergence to reconcile - the
-// relationship is pinned at compile time AND runtime in index.test.ts, so a
-// protocol classification change breaks the build instead of drifting.
 export const actInput = z.object({
   sessionId: ConnectorIdSchema,
   action: z.discriminatedUnion("type", [
@@ -478,7 +466,7 @@ export function createBrowserConnectors(
   const act = createConnector({
     id: BROWSER_ACT_CONNECTOR,
     description:
-      "Perform a state-changing browser action (click/type/navigate/key/scroll/switch_tab) in the session. Requires approval. Never put credentials or payment-card data in type.text.",
+      "Perform a state-changing browser action (click/type/navigate/key/scroll/switch_tab) in the session. Requires approval. Use non-sensitive text in type.text.",
     inputSchema: actInput,
     outputSchema: actOutput,
     permissions: {

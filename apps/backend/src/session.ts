@@ -353,8 +353,6 @@ export class SessionAgent extends Agent<Env, SessionState> {
       case "screenshot_result":
       case "tabs_result":
       case "action_result":
-      case "cards_result":
-      case "card_submission_result":
       case "pong":
         this.coordinator.resolvePending(ev);
         return;
@@ -678,12 +676,6 @@ export class SessionAgent extends Agent<Env, SessionState> {
       !dryRun &&
       (this.state.protocolVersion !== PROTOCOL_VERSION ||
         !(this.state.capabilities ?? []).includes("safe-write-v3"))
-    ) {
-      return { kind: "unsupported", commandId: command.commandId };
-    }
-    if (
-      (command.type === "list_cards" || command.type === "submit_card") &&
-      !(this.state.capabilities ?? []).includes("local-card-vault-v1")
     ) {
       return { kind: "unsupported", commandId: command.commandId };
     }
