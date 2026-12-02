@@ -21,9 +21,18 @@ pnpm --filter @understudy/extension build:store
 pnpm --filter @understudy/extension zip:store
 ```
 
-`test:e2e` uses local Chrome and the existing `ws` package. It loads the store
-build, configures hosting through the side panel, and exercises bounded
+`test:e2e` validates the store manifest and loads the internal E2E build in local Chrome.
+It configures hosting through the side panel and exercises bounded
 semantic discovery across large pages, frames, and shadow DOM.
+
+## Release a protocol change
+
+1. Merge the Understudy protocol change to `dev`.
+2. Deploy the matching protocol fork to the hosted Smart Compliance Platform
+   (SCP) browser gateway.
+3. Promote Understudy's release commit from `dev` to `master`.
+4. Submit the store ZIP for that commit and record it once Chrome Web Store
+   publishes it. Follow [the store submission procedure](WEBSTORE.md).
 
 ## Verify semantic discovery
 
@@ -53,8 +62,10 @@ semantic discovery across large pages, frames, and shadow DOM.
 1. Build with `pnpm --filter @understudy/extension build:store`.
 2. Open `chrome://extensions`, enable Developer mode, and choose Load unpacked.
 3. Select `apps/extension/.output/chrome-mv3-store/`.
-4. Confirm the manifest requests only the expected debugger, storage, alarms,
-   side-panel, and canonical-host permissions.
+4. Confirm the manifest requests the expected debugger, storage, alarms, and
+   side-panel permissions. Check that both host permissions and external
+   message matches contain exactly `https://understudy.proofof.tech/*` and
+   `https://browser.nomixhq.com/*`.
 
 Do not use WXT development mode for release acceptance.
 
@@ -67,7 +78,9 @@ Use the pinned staging build to test hosted changes before store submission:
 3. Load `apps/extension/.output/chrome-mv3-staging/` through `chrome://extensions`.
 4. Confirm Chrome reports extension ID `ebpcldlibljfjhcfknagjcdmhggeknfc`.
 5. Sign in at `https://staging.understudy.proofof.tech/dashboard` and pair the browser.
-6. Reject pairing messages from production, loopback, query-bearing, fragment-bearing, and trailing-slash sender URLs.
+6. Confirm the extension rejects pairing messages from either production host
+   and from loopback. On staging, verify that a fragment on the exact pairing
+   page is accepted and that a query or trailing slash is refused.
 7. Verify hosted control, OAuth, Model Context Protocol (MCP), dashboard, privacy, and side-panel links remain on staging.
 
 The staging extension retains internal controls and broad host permissions. Do not submit it to the Chrome Web Store.
@@ -85,9 +98,17 @@ The staging extension retains internal controls and broad host permissions. Do n
    acknowledges the new version, then become available without re-pairing.
 6. Remove an origin used by a controlled tab. The backend must fence the lease,
    terminalize the session, and push the narrower policy immediately.
-7. Replay or alter the pairing offer and try it from another origin. Each must
-   fail. Pairing the same installation again must rotate its credential rather
-   than leave a live predecessor.
+7. Replay or alter the pairing offer and try it from an unlisted origin. Each
+   must fail. Re-pair with Understudy and verify that the device credential
+   rotates and the previous credential stops working.
+
+## Verify SCP pairing
+
+1. In the SCP console, create a pairing offer. Open the link in the Chrome
+   profile with the store extension installed.
+2. Confirm the gateway page at `https://browser.nomixhq.com/dashboard/pair`
+   removes the fragment from the current history entry and pairs the extension.
+3. Restart Chrome and verify that the same device reconnects to the SCP gateway.
 
 ## Exercise lifecycle convergence
 

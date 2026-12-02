@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 import WebSocket, { WebSocketServer } from "ws";
+import { validateStoreManifest } from "./store-release.mjs";
 
 class CdpClient {
   static connect(url) {
@@ -53,7 +54,8 @@ const storeManifest = JSON.parse(
   await readFile(path.join(storeExtensionDir, "manifest.json"), "utf8"),
 );
 const manifest = JSON.parse(await readFile(path.join(extensionDir, "manifest.json"), "utf8"));
-if (storeManifest.version !== "0.2.0" || manifest.version !== "0.2.0") {
+validateStoreManifest(storeManifest, "0.2.0");
+if (manifest.version !== "0.2.0") {
   throw new Error("unexpected extension build version");
 }
 

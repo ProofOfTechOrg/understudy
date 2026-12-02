@@ -1,16 +1,17 @@
-import { SERVICE_ORIGIN } from "../service-origin";
+import { SERVICE_ORIGINS } from "../service-origin";
+import type { PairingOffer } from "./pairing-client";
 
 export function externalPairingOffer(
   message: unknown,
   sender: { url?: string },
-  serviceOrigin: string = SERVICE_ORIGIN,
-): string | null {
-  if (
-    typeof sender.url !== "string" ||
-    sender.url !== `${serviceOrigin}/dashboard/pair`
-  ) {
-    return null;
-  }
+  serviceOrigins: readonly string[] = SERVICE_ORIGINS,
+): PairingOffer | null {
+  if (typeof sender.url !== "string") return null;
+  const [pageUrl] = sender.url.split("#", 1);
+  const serviceOrigin = serviceOrigins.find(
+    (origin) => pageUrl === `${origin}/dashboard/pair`,
+  );
+  if (serviceOrigin === undefined) return null;
   if (typeof message !== "object" || message === null || Array.isArray(message)) {
     return null;
   }
@@ -23,5 +24,5 @@ export function externalPairingOffer(
   ) {
     return null;
   }
-  return record.offer;
+  return { offer: record.offer, serviceOrigin };
 }

@@ -20,6 +20,10 @@ const targets = JSON.parse(
 );
 const EXTENSION_ID = targets.production.extensionId;
 const PRODUCTION_ORIGIN = targets.production.origin;
+const STORE_MATCHES = [
+  PRODUCTION_ORIGIN,
+  ...targets.production.additionalServiceOrigins,
+].map((origin) => `${origin}/*`);
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 
@@ -86,16 +90,21 @@ export function validateStoreManifest(manifest, expectedVersion, allowLegacyPair
   if (manifest.homepage_url !== `${PRODUCTION_ORIGIN}/dashboard`) {
     throw new Error("store manifest homepage is not production");
   }
-  const externalMatches = manifest.externally_connectable?.matches;
-  const legacyPairing = allowLegacyPairing && externalMatches === undefined;
-  if (
-    JSON.stringify(manifest.host_permissions) !==
-      JSON.stringify([`${PRODUCTION_ORIGIN}/*`]) ||
-    (!legacyPairing &&
-      JSON.stringify(externalMatches) !== JSON.stringify([`${PRODUCTION_ORIGIN}/*`]))
-  ) {
-    throw new Error("store manifest network origins are not production-only");
+  const hostMatches = JSON.stringify(manifest.host_permissions);
+  const externalMatches = JSON.stringify(manifest.externally_connectable?.matches);
+  const expectedMatches = JSON.stringify(STORE_MATCHES);
+  if (hostMatches === expectedMatches && externalMatches === expectedMatches) return;
+
+  if (allowLegacyPairing && expectedVersion === "0.1.2") {
+    const legacyMatches = JSON.stringify([`${PRODUCTION_ORIGIN}/*`]);
+    if (
+      hostMatches === legacyMatches &&
+      (externalMatches === undefined || externalMatches === legacyMatches)
+    ) {
+      return;
+    }
   }
+  throw new Error("store manifest network origins do not match the store allowlist");
 }
 
 export async function verifyStoreRelease({
@@ -111,11 +120,7 @@ export async function verifyStoreRelease({
     allowInReview,
   );
   const manifest = JSON.parse(await readFile(join(directory, "manifest.json"), "utf8"));
-  validateStoreManifest(
-    manifest,
-    release.version,
-    allowInReview && release.version === "0.1.2",
-  );
+  validateStoreManifest(manifest, release.version, allowInReview);
   const directoryDigest = await contentDigest(directory);
   if (directoryDigest !== release.contentSha256) {
     throw new Error("store build content does not match the recorded release");

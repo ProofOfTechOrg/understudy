@@ -31,9 +31,13 @@ try {
     throw new Error("staging manifest identity, authority, or pinned key is invalid");
   }
   const bundledSource = await readBundleSource(directory);
+  const productionOrigins = [
+    targets.production.origin,
+    ...targets.production.additionalServiceOrigins,
+  ];
   if (
     !bundledSource.includes(STAGING_ORIGIN) ||
-    bundledSource.includes(targets.production.origin)
+    productionOrigins.some((origin) => bundledSource.includes(origin))
   ) {
     throw new Error("staging bundle is not pinned exclusively to the staging origin");
   }

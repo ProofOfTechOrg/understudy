@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "production": {
     "origin": "https://understudy.proofof.tech",
+    "additionalServiceOrigins": ["https://browser.nomixhq.com"],
     "extensionId": "lbmbdjjaodgipnleaggclnobbijpadee"
   },
   "staging": {

@@ -21,11 +21,12 @@ import { routeCommand } from "../core/router";
 import { RetryableStartupGate } from "../core/startup-gate";
 import { externalPairingOffer } from "../core/external-pairing";
 import {
-  DEFAULT_SERVICE_ORIGIN,
   PairingError,
   PairingClaimCoordinator,
   type PairingClaim,
+  type PairingOffer,
   redeemPairingOffer,
+  samePairingOffer,
 } from "../core/pairing-client";
 import { ReconnectingWs } from "../core/ws-client";
 import { deleteObsoleteDatabase } from "../core/delete-obsolete-database";
@@ -44,6 +45,7 @@ import type {
   SwMsg,
   WsStatus,
 } from "../messaging";
+import { SERVICE_ORIGINS } from "../service-origin";
 import { controlledTabInfo } from "../tabs";
 
 // Attended URLs can contain a legacy extension token. Keep them in
@@ -115,7 +117,7 @@ let attendedWritesBlocked = false;
 let attendedTerminal = false;
 const profileClient = new ProfileClient(
   () => broadcastState(),
-  __UNDERSTUDY_ORIGIN_PINNED__ ? DEFAULT_SERVICE_ORIGIN : undefined,
+  __UNDERSTUDY_ORIGIN_PINNED__ ? SERVICE_ORIGINS : undefined,
 );
 const pairingClaims = new PairingClaimCoordinator(browser.storage.local);
 
@@ -1072,7 +1074,7 @@ function handlePanelMsg(msg: PanelMsg, port: Browser.runtime.Port): void {
 }
 
 // The dashboard offer is redeemed only after Chrome verifies the external sender.
-function schedulePairing(offer: string, request: number): Promise<boolean> {
+function schedulePairing(offer: PairingOffer, request: number): Promise<boolean> {
   pairingState = { phase: "pairing" };
   broadcastState();
   const queued = pairingClaims.request(offer);
@@ -1094,15 +1096,15 @@ function schedulePairing(offer: string, request: number): Promise<boolean> {
 }
 
 async function pairDevice(
-  targetOffer: string | null,
+  targetOffer: PairingOffer | null,
   request: number,
 ): Promise<boolean> {
   for (;;) {
     let claim: PairingClaim | null = null;
     try {
-      claim = await pairingClaims.next(targetOffer, async () => {
+      claim = await pairingClaims.next(targetOffer, async (serviceOrigin) => {
         if (__UNDERSTUDY_STORE__) await storeRuntimeGate.wait();
-        return profileClient.pairingCredential();
+        return profileClient.pairingCredential(serviceOrigin);
       });
       if (claim === null) return false;
       if (!(await pairingClaims.markDispatched(claim))) {
@@ -1112,7 +1114,7 @@ async function pairDevice(
       const result = await redeemPairingOffer(
         claim.offer,
         claim.previousCredential,
-        DEFAULT_SERVICE_ORIGIN,
+        claim.serviceOrigin,
         claim.claimId,
       );
       const disposition = await pairingClaims.disposition(claim);
@@ -1152,7 +1154,7 @@ async function pairDevice(
       if (cause instanceof PairingError && cause.status === 404 && claim !== null) {
         await pairingClaims.reject(claim).catch(() => {});
         if (
-          claim.offer !== targetOffer &&
+          (targetOffer === null || !samePairingOffer(claim, targetOffer)) &&
           request === hostingStopRequest
         ) {
           continue;
@@ -1164,7 +1166,7 @@ async function pairDevice(
 
     if (request !== hostingStopRequest) return false;
     if (targetOffer === null) continue;
-    if (claim.offer === targetOffer) {
+    if (samePairingOffer(claim, targetOffer)) {
       pairingState = { phase: "success" };
       log("paired with account; unattended hosting enabled");
       broadcastState();

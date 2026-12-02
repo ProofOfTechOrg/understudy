@@ -96,7 +96,7 @@ export class ProfileClient {
 
   constructor(
     private readonly onStatus?: (status: ProfileStatus) => void,
-    private readonly requiredServiceOrigin?: string,
+    private readonly allowedServiceOrigins?: readonly string[],
   ) {
     this.sessions = new SessionManager(
       () => this.requiredConfig().serviceOrigin,
@@ -197,9 +197,12 @@ export class ProfileClient {
     };
   }
 
-  async pairingCredential(): Promise<string | undefined> {
+  async pairingCredential(serviceOrigin: string): Promise<string | undefined> {
     await this.ensureInitialized();
-    return this.credentialRevoked ? undefined : this.config?.deviceCredential;
+    if (this.credentialRevoked || this.config?.serviceOrigin !== serviceOrigin) {
+      return undefined;
+    }
+    return this.config.deviceCredential;
   }
 
   async pairingTransitionPersisted(expected: ProfileConfig): Promise<boolean> {
@@ -245,7 +248,9 @@ export class ProfileClient {
   ): Promise<void> {
     const discardPrevious =
       previousCredential !== undefined &&
-      this.config?.deviceCredential === previousCredential &&
+      this.config !== null &&
+      this.config.serviceOrigin === config.serviceOrigin &&
+      this.config.deviceCredential === previousCredential &&
       this.config.deviceId !== config.deviceId;
     return this.configureWithTransition(config, discardPrevious, true);
   }
@@ -524,6 +529,7 @@ export class ProfileClient {
             new URL("/v1/device/connect-ticket", config.serviceOrigin).toString(),
             {
               method: "POST",
+              redirect: "error",
               headers: {
                 authorization: `Bearer ${config.deviceCredential}`,
                 "content-type": "application/json",
@@ -1184,9 +1190,6 @@ export class ProfileClient {
     } catch {
       active = null;
     }
-    if (active !== null && stored.policyVersion === undefined) {
-      await browser.storage.local.set({ policyVersion: active.policyVersion });
-    }
     let staged: ProfileConfig | null;
     try {
       staged =
@@ -1198,10 +1201,8 @@ export class ProfileClient {
       staged = null;
     }
     if (
-      this.requiredServiceOrigin !== undefined &&
       stored.serviceOrigin !== undefined &&
-      (active === null ||
-        active.serviceOrigin !== this.requiredServiceOrigin)
+      !this.allowsServiceOrigin(active)
     ) {
       await browser.storage.local.remove([...PROFILE_STATE_KEYS]);
       return {
@@ -1212,14 +1213,15 @@ export class ProfileClient {
       };
     }
     if (
-      this.requiredServiceOrigin !== undefined &&
       stored[STAGED_CONFIG_KEY] !== null &&
       stored[STAGED_CONFIG_KEY] !== undefined &&
-      (staged === null ||
-        staged.serviceOrigin !== this.requiredServiceOrigin)
+      !this.allowsServiceOrigin(staged)
     ) {
       staged = null;
       await browser.storage.local.remove(STAGED_CONFIG_KEY);
+    }
+    if (active !== null && stored.policyVersion === undefined) {
+      await browser.storage.local.set({ policyVersion: active.policyVersion });
     }
     return {
       active,
@@ -1282,12 +1284,16 @@ export class ProfileClient {
   }
 
   private assertServiceOrigin(config: ProfileConfig): void {
-    if (
-      this.requiredServiceOrigin !== undefined &&
-      config.serviceOrigin !== this.requiredServiceOrigin
-    ) {
+    if (!this.allowsServiceOrigin(config)) {
       throw new Error("profile service origin is not allowed in this build");
     }
+  }
+
+  private allowsServiceOrigin(config: ProfileConfig | null): boolean {
+    return (
+      this.allowedServiceOrigins === undefined ||
+      (config !== null && this.allowedServiceOrigins.includes(config.serviceOrigin))
+    );
   }
 
   private pairedTransitionCommitted(

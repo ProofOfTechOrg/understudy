@@ -11,7 +11,7 @@ import {
   readBoundedJson,
   withRequestDeadline,
 } from "./request-deadline";
-import { SERVICE_ORIGIN } from "../service-origin";
+import { SERVICE_ORIGIN, isServiceOrigin } from "../service-origin";
 
 export const DEFAULT_SERVICE_ORIGIN = SERVICE_ORIGIN;
 export const PAIRING_CLAIM_KEY = "understudy:pairingClaim";
@@ -24,9 +24,16 @@ interface PairingClaimStorage {
   remove(key: string): Promise<void>;
 }
 
-export interface PairingClaim {
+export interface PairingOffer {
   offer: string;
+  serviceOrigin: string;
+}
+
+interface PairingClaimIdentity extends PairingOffer {
   claimId: string;
+}
+
+export interface PairingClaim extends PairingClaimIdentity {
   previousCredential: string | undefined;
 }
 
@@ -36,14 +43,9 @@ interface PairingIntent extends PairingClaim {
   phase: PairingClaimPhase;
 }
 
-interface QueuedPairingIntent {
-  offer: string;
-  claimId: string;
-}
-
 interface PairingIntentState {
   active: PairingIntent;
-  queued: QueuedPairingIntent | null;
+  queued: PairingClaimIdentity | null;
   stopRequested: boolean;
 }
 
@@ -58,7 +60,7 @@ export class PairingClaimCoordinator {
 
   constructor(private readonly storage: PairingClaimStorage) {}
 
-  request(offer: string): Promise<void> {
+  request(offer: PairingOffer): Promise<void> {
     return this.exclusive(async () => {
       const stored = await loadPairingState(this.storage);
       if (stored === null) {
@@ -69,16 +71,16 @@ export class PairingClaimCoordinator {
         });
         return;
       }
-      if (stored.active.offer === offer) {
+      if (samePairingOffer(stored.active, offer)) {
         return;
       }
       if (stored.active.phase === "dispatched") {
         await putPairingState(this.storage, {
           active: stored.active,
           queued:
-            stored.queued?.offer === offer
+            stored.queued !== null && samePairingOffer(stored.queued, offer)
               ? stored.queued
-              : { offer, claimId: createPairingClaimId() },
+              : { ...offer, claimId: createPairingClaimId() },
           stopRequested: false,
         });
         return;
@@ -92,8 +94,8 @@ export class PairingClaimCoordinator {
   }
 
   next(
-    targetOffer: string | null,
-    getCurrentCredential: () => Promise<string | undefined>,
+    targetOffer: PairingOffer | null,
+    getCurrentCredential: (serviceOrigin: string) => Promise<string | undefined>,
   ): Promise<PairingClaim | null> {
     return this.exclusive(async () => {
       const stored = await loadPairingState(this.storage);
@@ -101,7 +103,7 @@ export class PairingClaimCoordinator {
       if (
         targetOffer !== null &&
         stored.active.phase !== "dispatched" &&
-        stored.active.offer !== targetOffer
+        !samePairingOffer(stored.active, targetOffer)
       ) {
         return null;
       }
@@ -112,7 +114,7 @@ export class PairingClaimCoordinator {
         ...stored,
         active: {
           ...stored.active,
-          previousCredential: await getCurrentCredential(),
+          previousCredential: await getCurrentCredential(stored.active.serviceOrigin),
           phase: "ready",
         },
       };
@@ -245,7 +247,7 @@ async function putPairingState(
 ): Promise<void> {
   await storage.set({
     [PAIRING_CLAIM_KEY]: {
-      version: 3,
+      version: 4,
       active: serializePairingIntent(state.active),
       queued: state.queued,
       stopRequested: state.stopRequested,
@@ -265,9 +267,13 @@ function parsePairingState(value: unknown): PairingIntentState | null {
     credentialResolved?: unknown;
     previousCredential?: unknown;
   };
-  if (candidate.version === 3) {
-    const active = parsePairingIntent(candidate.active);
-    const queued = parseQueuedPairingIntent(candidate.queued);
+  if (candidate.version === 3 || candidate.version === 4) {
+    const legacyOrigin = candidate.version === 3 ? DEFAULT_SERVICE_ORIGIN : undefined;
+    const active = parsePairingIntent(candidate.active, legacyOrigin);
+    const queued =
+      candidate.queued === null
+        ? null
+        : parsePairingClaimIdentity(candidate.queued, legacyOrigin);
     if (
       active === null ||
       queued === undefined ||
@@ -302,6 +308,7 @@ function parseLegacyPairingState(candidate: {
     active: {
       offer: candidate.offer as string,
       claimId: candidate.claimId as string,
+      serviceOrigin: DEFAULT_SERVICE_ORIGIN,
       previousCredential: nullableCredential(candidate.previousCredential),
       phase: credentialResolved ? "ready" : "preparing",
     },
@@ -310,17 +317,14 @@ function parseLegacyPairingState(candidate: {
   };
 }
 
-function parsePairingIntent(value: unknown): PairingIntent | null {
-  if (typeof value !== "object" || value === null) return null;
+function parsePairingIntent(value: unknown, legacyOrigin?: string): PairingIntent | null {
+  const identity = parsePairingClaimIdentity(value, legacyOrigin);
+  if (identity === undefined) return null;
   const candidate = value as {
-    offer?: unknown;
-    claimId?: unknown;
     previousCredential?: unknown;
     phase?: unknown;
   };
   if (
-    !validOffer(candidate.offer) ||
-    !validClaimId(candidate.claimId) ||
     !validPreviousCredential(candidate.previousCredential) ||
     (candidate.phase !== "preparing" &&
       candidate.phase !== "ready" &&
@@ -330,34 +334,42 @@ function parsePairingIntent(value: unknown): PairingIntent | null {
     return null;
   }
   return {
-    offer: candidate.offer as string,
-    claimId: candidate.claimId as string,
+    ...identity,
     previousCredential: nullableCredential(candidate.previousCredential),
     phase: candidate.phase,
   };
 }
 
-function parseQueuedPairingIntent(value: unknown): QueuedPairingIntent | null | undefined {
-  if (value === null) return null;
+function parsePairingClaimIdentity(
+  value: unknown,
+  legacyOrigin?: string,
+): PairingClaimIdentity | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const candidate = value as { offer?: unknown; claimId?: unknown };
-  return validOffer(candidate.offer) && validClaimId(candidate.claimId)
-    ? { offer: candidate.offer as string, claimId: candidate.claimId as string }
-    : undefined;
+  const candidate = value as { offer?: unknown; claimId?: unknown; serviceOrigin?: unknown };
+  const serviceOrigin = legacyOrigin ?? candidate.serviceOrigin;
+  if (
+    !validOffer(candidate.offer) ||
+    !validClaimId(candidate.claimId) ||
+    !isServiceOrigin(serviceOrigin)
+  ) {
+    return undefined;
+  }
+  return { offer: candidate.offer, claimId: candidate.claimId, serviceOrigin };
 }
 
 function serializePairingIntent(intent: PairingIntent): Record<string, unknown> {
   return {
     offer: intent.offer,
     claimId: intent.claimId,
+    serviceOrigin: intent.serviceOrigin,
     previousCredential: intent.previousCredential ?? null,
     phase: intent.phase,
   };
 }
 
-function newPairingIntent(offer: string): PairingIntent {
+function newPairingIntent(offer: PairingOffer): PairingIntent {
   return {
-    offer,
+    ...offer,
     claimId: createPairingClaimId(),
     previousCredential: undefined,
     phase: "preparing",
@@ -387,13 +399,18 @@ function toPairingClaim(intent: PairingIntent): PairingClaim {
   return {
     offer: intent.offer,
     claimId: intent.claimId,
+    serviceOrigin: intent.serviceOrigin,
     previousCredential: intent.previousCredential,
   };
 }
 
+export function samePairingOffer(left: PairingOffer, right: PairingOffer): boolean {
+  return left.offer === right.offer && left.serviceOrigin === right.serviceOrigin;
+}
+
 function samePairingClaim(left: PairingClaim, right: PairingClaim): boolean {
   return (
-    left.offer === right.offer &&
+    samePairingOffer(left, right) &&
     left.claimId === right.claimId &&
     left.previousCredential === right.previousCredential
   );
@@ -443,11 +460,15 @@ export async function redeemPairingOffer(
   if (!/^[A-Za-z0-9_-]{43}$/.test(claimId)) {
     throw new PairingError("The browser pairing attempt is invalid. Generate a new offer.");
   }
+  if (!isServiceOrigin(serviceOrigin)) {
+    throw new PairingError("The pairing service origin is not allowed in this build.");
+  }
   let response: Response;
   try {
     response = await withRequestDeadline(PAIRING_REQUEST_TIMEOUT_MS, (signal) =>
       fetch(new URL("/v1/pairing/claim", serviceOrigin).toString(), {
         method: "POST",
+        redirect: "error",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           offer,
