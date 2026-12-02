@@ -280,7 +280,16 @@ const CommandBase = {
 export const PageRequestWriteMethodSchema = z.enum(["POST", "PUT", "PATCH", "DELETE"]);
 export type PageRequestWriteMethod = z.infer<typeof PageRequestWriteMethodSchema>;
 
-export const PageRequestBodySchema: z.ZodType<z.infer<ReturnType<typeof z.json>>> = z.unknown().superRefine((value, ctx) => {
+// Named interfaces bound type expansion in Cloudflare RPC signatures.
+type PageRequestBody = string | number | boolean | null | PageRequestBodyArray | PageRequestBodyObject;
+
+export interface PageRequestBodyArray extends Array<PageRequestBody> {}
+
+export interface PageRequestBodyObject {
+  [key: string]: PageRequestBody;
+}
+
+export const PageRequestBodySchema: z.ZodType<PageRequestBody> = z.unknown().superRefine((value, ctx) => {
   const pending = [{ value, depth: 0 }];
   let count = 0;
   while (pending.length > 0) {
