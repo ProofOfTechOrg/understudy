@@ -77,12 +77,14 @@ If a result is pending, use `browser_get_result`; do not resubmit the action.
 
 ## Sensitive data
 
-`browser_type` accepts non-sensitive text. Keep passwords, API keys, and
-government identifiers out of it. Understudy has no server-side secret vault
-and no generic credential-fill tool.
+`browser_type` is for non-sensitive text only. NEVER send passwords, API keys,
+card numbers, card security codes, other credentials, or government identifiers
+through it. Understudy has no server-side secret vault and no generic
+credential-fill tool.
 
-Obtain the user's explicit approval before any irreversible action, including
-a purchase, message, deletion, publication, or OAuth grant.
+Stop before any irreversible action, including a purchase, message, deletion,
+publication, or OAuth grant. Obtain the user's explicit approval for that exact
+action.
 
 ## Failure handling
 

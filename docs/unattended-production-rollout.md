@@ -340,6 +340,6 @@ Stop the rollout on any credential surviving revocation, policy widening before 
 
 Rollback must not restore `fill_secret`, cloud-vault routes, `usk_v1`, pre-cutover OAuth props, or a secondary credential-bearing origin. Disable new leases, terminalize or suspend active assignments with exact fences, preserve external evidence, and fix the failing release layer.
 
-## Keep deferred features out of this release
+## Website credential storage
 
-`DEFERRED.md` records a future API-credential vault. It requires separate records, reviewed service adapters, and its own security review. Protocol 3 can ship independently of that feature.
+Understudy stores no website passwords, API tokens, or payment data in the extension or service. Sign in to each website in your own browser so agents can reuse the session. See the [website credential storage decision](../DEFERRED.md#website-credential-storage).

@@ -420,8 +420,8 @@ export function registerTools(server: McpServer, host: McpToolHost): void {
     {
       title: "Type text",
       description:
-        "Type non-sensitive text into the element behind a ref. Keep passwords, API keys, " +
-        "and other credentials out of this tool.",
+        "Type non-sensitive text into the element behind a ref. NEVER type passwords, API keys, " +
+        "card numbers, card security codes, or other credentials with this tool.",
       inputSchema: {
         ref: REF_INPUT,
         text: z.string().max(65536),

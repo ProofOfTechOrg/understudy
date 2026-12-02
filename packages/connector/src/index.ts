@@ -466,7 +466,8 @@ export function createBrowserConnectors(
   const act = createConnector({
     id: BROWSER_ACT_CONNECTOR,
     description:
-      "Perform a state-changing browser action (click/type/navigate/key/scroll/switch_tab) in the session. Requires approval. Use non-sensitive text in type.text.",
+      "Perform a state-changing browser action (click/type/navigate/key/scroll/switch_tab) in the session. Requires approval. " +
+      "NEVER put passwords, API keys, card numbers, card security codes, or other credentials in type.text.",
     inputSchema: actInput,
     outputSchema: actOutput,
     permissions: {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionStorageArea } from "./dedupe";
 import { SessionRuntime, type RuntimeAssignment, type RuntimeHost } from "./session-runtime";
 
@@ -35,6 +35,9 @@ function stubBrowser(
   vi.stubGlobal("browser", {
     storage: { session: storage },
     windows: { remove: vi.fn(remove), getAll },
+    debugger: { sendCommand: vi.fn(async () => ({})) },
+    runtime: { getManifest: () => ({ version: "0.1.0" }) },
+    tabs: { get: vi.fn(async () => ({ active: true })) },
   });
 }
 
@@ -188,5 +191,151 @@ describe("SessionRuntime dialog handling", () => {
         disposition: "dismiss",
       }),
     );
+  });
+});
+
+describe("SessionRuntime write journal", () => {
+  const journalKey = `understudy:journal:${ASSIGNMENT.sessionId}`;
+  const { leaseId, leaseEpoch, browserEpoch } = ASSIGNMENT;
+  const fence = { leaseId, leaseEpoch, browserEpoch };
+  const clickCommand = { type: "click", commandId: "command-1", ref: "ref-1" } as const;
+  const attempt = {
+    ...fence,
+    attemptId: "attempt-1",
+    commandId: clickCommand.commandId,
+    requestFingerprint: "a".repeat(64),
+  };
+  const event = { type: "action_result", commandId: "command-1", ok: true } as const;
+  const result = {
+    type: "command_result",
+    ...fence,
+    attemptId: "attempt-1",
+    commandId: "command-1",
+    event,
+  };
+
+  function stubWriteStorage() {
+    const values: Record<string, unknown> = {};
+    const storage = {
+      get: vi.fn(async (key: string) => ({ [key]: values[key] })),
+      set: vi.fn(async (items: Record<string, unknown>) => {
+        Object.assign(values, items);
+      }),
+      remove: vi.fn(async (key: string) => {
+        delete values[key];
+      }),
+    };
+    stubBrowser(async () => {}, vi.fn(), storage);
+    vi.stubGlobal("navigator", { userAgent: "test-browser" });
+    return { storage, values };
+  }
+
+  function createClickRuntime() {
+    const runtime = new SessionRuntime(ASSIGNMENT, host());
+    const click = vi.fn(async (_commandId: string, _ref: string) => event);
+    const peerSend = vi.fn((_frame: unknown) => true);
+    Object.assign(runtime, { cdp: { click }, peer: { send: peerSend } });
+    return { runtime, click, peerSend };
+  }
+
+  function writeGrant() {
+    return {
+      type: "write_grant",
+      ...fence,
+      attemptId: attempt.attemptId,
+      deadlineAt: new Date(Date.now() + 10_000).toISOString(),
+      command: clickCommand,
+    };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  it("executes a granted click once and persists its result before replying", async () => {
+    const { values } = stubWriteStorage();
+    const { runtime, click, peerSend } = createClickRuntime();
+    let recordsAtClick: unknown;
+    let recordsAtReply: unknown;
+    click.mockImplementationOnce(async () => {
+      recordsAtClick = values[journalKey];
+      return event;
+    });
+    peerSend.mockImplementation(() => {
+      recordsAtReply = values[journalKey];
+      return true;
+    });
+    await runtime.journal.prepare(attempt);
+    const grant = writeGrant();
+
+    await runtime["onServerFrame"](grant);
+    await runtime["onServerFrame"](grant);
+
+    expect(click).toHaveBeenCalledOnce();
+    expect(click).toHaveBeenCalledWith("command-1", "ref-1");
+    expect(recordsAtClick).toEqual([{ ...attempt, state: "started" }]);
+    expect(recordsAtReply).toEqual([{ ...attempt, state: "completed_unacked", event }]);
+    expect(peerSend.mock.calls).toEqual([[result]]);
+  });
+
+  it("marks a click with no durable result unknown after eviction without retrying or replaying it", async () => {
+    const { storage, values } = stubWriteStorage();
+    const { runtime, click, peerSend } = createClickRuntime();
+    click.mockImplementationOnce(async () => {
+      storage.set.mockRejectedValueOnce(new Error("journal persist failed"));
+      return event;
+    });
+    await runtime.journal.prepare(attempt);
+
+    await expect(runtime["onServerFrame"](writeGrant())).rejects.toThrow(
+      "journal persist failed",
+    );
+    expect(click).toHaveBeenCalledOnce();
+    expect(peerSend).not.toHaveBeenCalled();
+    expect(values[journalKey]).toEqual([{ ...attempt, state: "started" }]);
+
+    const restored = createClickRuntime();
+    await restored.runtime["onOpen"]();
+    const grant = writeGrant();
+    await restored.runtime["onServerFrame"](grant);
+    await restored.runtime["onServerFrame"]({
+      type: "write_prepare",
+      ...fence,
+      attemptId: "attempt-2",
+      commandId: "command-2",
+      commandType: "click",
+      deadlineAt: grant.deadlineAt,
+      requestFingerprint: "b".repeat(64),
+    });
+
+    expect(values[journalKey]).toEqual([{ ...attempt, state: "unknown" }]);
+    expect(restored.click).not.toHaveBeenCalled();
+    expect(restored.peerSend.mock.calls).toEqual([
+      [expect.objectContaining({ type: "hello" })],
+    ]);
+  });
+
+  it("replays a completed click result on open without executing the click", async () => {
+    stubWriteStorage();
+    const previous = new SessionRuntime(ASSIGNMENT, host());
+    await previous.journal.prepare(attempt);
+    await previous.journal.markStarted(attempt.attemptId);
+    await previous.journal.markCompleted(attempt.attemptId, event);
+    const { runtime, click, peerSend } = createClickRuntime();
+
+    await runtime["onOpen"]();
+
+    const hello = expect.objectContaining({ type: "hello" });
+    expect(peerSend.mock.calls).toEqual([[hello], [result]]);
+    peerSend.mockClear();
+    await runtime["onServerFrame"]({
+      type: "result_ack",
+      attemptId: attempt.attemptId,
+      commandId: clickCommand.commandId,
+    });
+    await runtime["onOpen"]();
+
+    expect(peerSend.mock.calls).toEqual([[hello]]);
+    expect(click).not.toHaveBeenCalled();
   });
 });
