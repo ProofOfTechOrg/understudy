@@ -738,10 +738,6 @@ export class AccountAgent extends DurableObject<Env> {
     }
     if (result.kind !== "terminal") return;
     const event = result.event;
-    if (input.draft.type === "submit_card" && event.type === "card_submission_result") {
-      await this.applyCardResultBookkeeping(actor, event);
-      return;
-    }
     if (await this.applySnapshotResultBookkeeping(actor, event)) return;
     if (event.type !== "action_result") return;
     const snapshot = await this.snapshotState(actor);
@@ -809,10 +805,6 @@ export class AccountAgent extends DurableObject<Env> {
   }
 
   private async applyPolledEventBookkeeping(actor: McpActorRef, event: Event): Promise<void> {
-    if (event.type === "card_submission_result") {
-      await this.applyCardResultBookkeeping(actor, event);
-      return;
-    }
     if (await this.applySnapshotResultBookkeeping(actor, event)) return;
     if (event.type !== "action_result") return;
     const snapshot = await this.snapshotState(actor);
@@ -882,16 +874,5 @@ export class AccountAgent extends DurableObject<Env> {
       valid: true,
     });
     return true;
-  }
-
-  private async applyCardResultBookkeeping(
-    actor: McpActorRef,
-    event: Extract<Event, { type: "card_submission_result" }>,
-  ): Promise<void> {
-    if (event.status === "outcome_unknown") {
-      await this.clearBinding(actor);
-      return;
-    }
-    await this.invalidateSnapshot(actor);
   }
 }

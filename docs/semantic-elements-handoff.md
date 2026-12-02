@@ -74,7 +74,7 @@ structured object.
 | Runtime routing | `apps/extension/src/core/router.ts`, `session-runtime.ts`, `entrypoints/background.ts` | Semantic command dispatch, fixed failures, child-session identity, and mutation invalidation |
 | MCP and account state | `apps/backend/src/mcp/tools.ts`, `mcp/outcomes.ts`, `account-agent.ts`, `session.ts` | Structured tools, untrusted rendering, capability negotiation, and exact snapshot binding |
 | Attribution | `apps/extension/public/THIRD_PARTY_NOTICES.txt` | Pinned Stagehand source, copyright, and MIT text |
-| Real Chrome | `apps/extension/scripts/e2e.mjs` | Large page, frames, shadow DOM, find/inspect/next, deltas, stale refs, and semantic payment refs |
+| Real Chrome | `apps/extension/scripts/e2e.mjs` | Large page, frames, shadow DOM, find/inspect/next, deltas, and stale refs |
 
 ## Capture and data boundary
 
@@ -129,11 +129,6 @@ immutable delta baseline. Navigation, frame-topology change, target detach,
 attachment change, and worker eviction clear that baseline. A subsequent
 `changesOnly` capture applies a delta only when loader, URL, and topology still
 match; the capture itself always advances the generation and remints refs.
-
-Payment submission validates every ref and action capability before sensitive
-mode. After sensitive mode begins, semantic reads, screenshots, page-derived
-errors, and automatic retries remain unavailable. Any failure after insertion
-may have begun remains `outcome_unknown`.
 
 ## Decisions and rejected alternatives
 
@@ -253,7 +248,7 @@ the exact source tree on which it ran.
 | Extension full suite | Passed: 307 Vitest and 3 release integration tests |
 | Root typecheck/build/test | Passed; connector 29 tests also passed |
 | Dependency audit | Passed release threshold: 0 critical/high; 2 moderate and 2 low transitive advisories remain |
-| Real-Chrome E2E | Passed: large bounded capture, late find, frames/shadow DOM, pointer replacement, eviction, payment, and non-egress |
+| Real-Chrome E2E | Passed: large bounded capture, late find, frames/shadow DOM, pointer replacement, and eviction |
 | Store build and ZIP | Passed; store ZIP is 142,127 bytes |
 | Wrangler types and dry run | Passed; dry run emitted only the known multi-environment warning |
 | Independent clean-code review | Clean after all fixes |
@@ -282,6 +277,5 @@ All commands above pass on the implementation tree. PR #24 merged the implementa
 
 Do not add a Stagehand runtime dependency, observation LLM, selector or XPath
 surface, persistent page/action cache, automatic write retry or self-healing,
-protocol 4, alternate control origin, semantic payment-field interpretation,
-amount verification, payment-status inference, or an unrelated vault or
-deployment redesign.
+protocol 4, an alternate control origin, or a redesign of deployment or
+credential storage.

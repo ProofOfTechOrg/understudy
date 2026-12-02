@@ -2,7 +2,7 @@
 
 # Operate the Understudy backend
 
-The backend is a Cloudflare Worker with Hono, OAuth Provider, Agents SDK Durable Objects, SQLite coordination, Analytics Engine telemetry, and a rate-limit backstop. It coordinates browser work but never runs Chromium or stores payment cards.
+The backend is a Cloudflare Worker with Hono, OAuth Provider, Agents SDK Durable Objects, SQLite coordination, Analytics Engine telemetry, and a rate-limit backstop. It coordinates work in the paired browser.
 
 ## Object topology
 
@@ -132,7 +132,7 @@ The canonical host is `https://understudy.proofof.tech`. Canonical HTTP requests
 
 ## Telemetry boundary
 
-Telemetry is content-free. Never add page URL, title, content, dialog text, screenshot data, refs, card aliases, card values, credentials, tickets, or complete socket URLs.
+Telemetry is content-free. Never add page URL, title, content, dialog text, screenshot data, refs, credentials, tickets, or complete socket URLs.
 
 ## Verify
 

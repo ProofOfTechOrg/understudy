@@ -1,8 +1,6 @@
 import type { AssignmentInventory, OwnedWindow, TabInfo } from "@understudy/protocol";
 import type { Browser } from "wxt/browser";
 import { controlledTabInfo } from "../tabs";
-import { CardVault } from "../payment/card-vault";
-import { IndexedDbCardVaultStore } from "../payment/indexeddb-card-store";
 import {
   ownedWindowBootstrapUrl,
   ownedWindowFromBootstrapUrl,
@@ -79,7 +77,6 @@ export class SessionManager implements RuntimeHost {
   private vacated: ClosureRecord[] = [];
   private persistTail: Promise<void> = Promise.resolve();
   private mutationTail: Promise<void> = Promise.resolve();
-  private readonly cards = new CardVault(new IndexedDbCardVaultStore());
 
   constructor(
     private readonly getServiceOrigin: () => string,
@@ -92,10 +89,6 @@ export class SessionManager implements RuntimeHost {
 
   browserEpoch(): string {
     return this.getBrowserEpoch();
-  }
-
-  paymentVault(): CardVault {
-    return this.cards;
   }
 
   isCurrent(runtime: SessionRuntime): boolean {
@@ -302,7 +295,6 @@ export class SessionManager implements RuntimeHost {
       if (!this.ownedWindowRegistry.some((owned) => sameOwnedWindow(raw, owned))) continue;
       const runtime = new SessionRuntime({ ...raw }, this);
       this.install(runtime);
-      if (raw.sensitive === true) runtime.beginCleanup("release");
       restored.push(runtime);
     }
     // Checkpoint discovered markers before physical cleanup. If the worker is
@@ -430,10 +422,7 @@ export class SessionManager implements RuntimeHost {
   controlInventory(): {
     assignments: AssignmentInventory[];
     ownedWindows: OwnedWindow[];
-  } | null {
-    if ([...this.byLease.values()].some((runtime) => runtime.assignment.sensitive === true)) {
-      return null;
-    }
+  } {
     return {
       assignments: this.inventory(),
       ownedWindows: this.ownedWindows(),
@@ -531,48 +520,6 @@ export class SessionManager implements RuntimeHost {
 
   async onTabChanged(_runtime: SessionRuntime): Promise<void> {
     // URLs and titles are intentionally not persisted.
-  }
-
-  async prepareSensitiveComplete(runtime: SessionRuntime): Promise<boolean> {
-    if (!this.isCurrent(runtime)) return false;
-    runtime.beginSensitiveCompletion();
-    await this.serializeMutation(() => this.persist());
-    if (!(await runtime.closeSensitiveTab())) {
-      return false;
-    }
-    return this.mutateAndPersist(() => {
-      if (!this.isCurrent(runtime)) return false;
-      runtime.assignment.cleanupIntent = "release";
-      this.enqueueClosure(runtime.assignment);
-      this.ownedWindowRegistry = this.ownedWindowRegistry.filter(
-        (owned) => !sameOwnedWindow(owned, runtime.assignment),
-      );
-      return true;
-    }, Boolean);
-  }
-
-  finalizeSensitiveComplete(runtime: SessionRuntime): Promise<void> {
-    runtime.finishSensitive();
-    return this.mutateAndPersist(() => {
-      if (!this.isCurrent(runtime)) return false;
-      this.uninstall(runtime);
-      return true;
-    }, Boolean).then(() => undefined);
-  }
-
-  async abortSensitive(runtime: SessionRuntime): Promise<void> {
-    if (!this.isCurrent(runtime)) return;
-    await this.cleanup(runtime, "release");
-  }
-
-  enterSensitive(runtime: SessionRuntime): Promise<void> {
-    return this.serializeMutation(async () => {
-      if (!this.isCurrent(runtime)) throw new Error("session runtime is no longer current");
-      runtime.assignment.sensitive = true;
-      // Persistence is the gate before decryption, but the in-memory suppression
-      // latch must fail closed until teardown confirms that the tab is gone.
-      await this.persist();
-    });
   }
 
   private install(runtime: SessionRuntime): void {
@@ -980,11 +927,16 @@ function emptyManagerState(): PersistedManagerState {
 function parseManagedAssignments(values: unknown[]): ManagedAssignment[] {
   return values.flatMap((value) => {
     if (!isAssignmentShape(value)) return [];
-    const item = value as Omit<ManagedAssignment, "policyVersion"> & {
+    const { sensitive, ...item } = value as Omit<ManagedAssignment, "policyVersion"> & {
       policyVersion?: unknown;
+      sensitive?: true;
     };
+    // A stored assignment from an earlier development build can flag a window with payment card input.
     return [{
       ...item,
+      ...(sensitive === true && item.cleanupIntent !== "discard"
+        ? { cleanupIntent: "release" as const }
+        : {}),
       policyVersion:
         typeof item.policyVersion === "number" &&
         Number.isInteger(item.policyVersion) &&
@@ -997,7 +949,7 @@ function parseManagedAssignments(values: unknown[]): ManagedAssignment[] {
 
 function isAssignmentShape(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
-  const item = value as Partial<ManagedAssignment>;
+  const item = value as Partial<ManagedAssignment> & { sensitive?: unknown };
   return (
     typeof item.sessionId === "string" &&
     typeof item.leaseId === "string" &&
@@ -1099,7 +1051,6 @@ function restoreAssignment(
   snapshot: ManagedAssignment,
 ): void {
   delete target.cleanupIntent;
-  delete target.sensitive;
   Object.assign(target, cloneAssignment(snapshot));
 }
 

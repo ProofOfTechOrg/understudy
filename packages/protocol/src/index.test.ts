@@ -40,10 +40,6 @@ describe("command result correlation", () => {
     expect(isCommandResultEvent("inspect_elements", "elements_result")).toBe(true);
     expect(isCommandResultEvent("continue_elements", "elements_result")).toBe(true);
     expect(isCommandResultEvent("get_tabs", "tabs_result")).toBe(true);
-    expect(isCommandResultEvent("list_cards", "cards_result")).toBe(true);
-    expect(isCommandResultEvent("submit_card", "card_submission_result")).toBe(true);
-    expect(isCommandResultEvent("submit_card", "action_result")).toBe(false);
-    expect(isCommandResultEvent("click", "cards_result")).toBe(false);
     expect(isCommandResultEvent("fill_secret", "action_result")).toBe(false);
     expect(isCommandType("fill_secret")).toBe(false);
   });
@@ -141,32 +137,23 @@ describe("CommandSchema", () => {
     ).toBe(false);
   });
 
-  it("parses a valid card submission command", () => {
-    const cmd = {
+  it("rejects retired local card commands", () => {
+    const list = { type: "list_cards", commandId: "c1" };
+    const submit = {
       type: "submit_card",
-      commandId: "c1",
+      commandId: "c2",
       cardAlias: "travel-card",
       numberRef: "number-ref",
-      expiry: { kind: "split", monthRef: "month-ref", yearRef: "year-ref" },
+      expiry: { kind: "combined", ref: "expiry-ref" },
       cvvRef: "cvv-ref",
-      cardholderNameRef: "name-ref",
       submitRef: "submit-ref",
     };
-    expect(parseCommand(cmd)).toEqual(cmd);
+
+    expect(CommandSchema.safeParse(list).success).toBe(false);
+    expect(CommandSchema.safeParse(submit).success).toBe(false);
   });
 
-  it("leaves duplicate card refs to the fixed-result executor and rejects fill_secret", () => {
-    expect(
-      safeParseCommand({
-        type: "submit_card",
-        commandId: "c1",
-        cardAlias: "travel-card",
-        numberRef: "same-ref",
-        expiry: { kind: "combined", ref: "expiry-ref" },
-        cvvRef: "cvv-ref",
-        submitRef: "same-ref",
-      }).success,
-    ).toBe(true);
+  it("rejects fill_secret", () => {
     expect(
       safeParseCommand({
         type: "fill_secret",
@@ -192,7 +179,7 @@ describe("CommandSchema", () => {
     ).toBe(false);
   });
 
-  it("enforces bounded IDs, refs, text, keys, URLs, and card aliases", () => {
+  it("enforces bounded IDs, refs, text, keys, and URLs", () => {
     expect(safeParseCommand({ type: "get_tabs", commandId: "x".repeat(129) }).success).toBe(false);
     expect(
       safeParseCommand({ type: "click", commandId: "c", ref: "r".repeat(257) }).success,
@@ -213,17 +200,6 @@ describe("CommandSchema", () => {
         type: "navigate",
         commandId: "c",
         url: `https://example.com/${"x".repeat(8 * 1024)}`,
-      }).success,
-    ).toBe(false);
-    expect(
-      safeParseCommand({
-        type: "submit_card",
-        commandId: "c",
-        cardAlias: "s".repeat(65),
-        numberRef: "number",
-        expiry: { kind: "combined", ref: "expiry" },
-        cvvRef: "cvv",
-        submitRef: "submit",
       }).success,
     ).toBe(false);
   });
@@ -282,20 +258,6 @@ describe("isWriteCommand", () => {
     expect(isWriteCommand(snap)).toBe(false);
   });
 
-  it("classifies submit_card as a write and list_cards as a read", () => {
-    const submitCard: Command = {
-      type: "submit_card",
-      commandId: "c1",
-      cardAlias: "travel-card",
-      numberRef: "number",
-      expiry: { kind: "combined", ref: "expiry" },
-      cvvRef: "cvv",
-      submitRef: "submit",
-    };
-    expect(isWriteCommand(submitCard)).toBe(true);
-    expect(isWriteCommand({ type: "list_cards", commandId: "c2" })).toBe(false);
-  });
-
   it("classifies resolve_ref as a read - the dry-run probe must run freely", () => {
     const probe: Command = { type: "resolve_ref", commandId: "c1", ref: "opaque-ref" };
     expect(isWriteCommand(probe)).toBe(false);
@@ -318,16 +280,6 @@ describe("isWriteCommand", () => {
       { type: "navigate", commandId: "c", url: "https://example.com/" },
       { type: "click", commandId: "c", ref: "r" },
       { type: "type", commandId: "c", ref: "r", text: "t" },
-      { type: "list_cards", commandId: "c" },
-      {
-        type: "submit_card",
-        commandId: "c",
-        cardAlias: "travel-card",
-        numberRef: "number",
-        expiry: { kind: "combined", ref: "expiry" },
-        cvvRef: "cvv",
-        submitRef: "submit",
-      },
       { type: "key", commandId: "c", keys: "Enter" },
       { type: "scroll", commandId: "c", dy: 10 },
       { type: "wait", commandId: "c", for: "load" },
@@ -578,26 +530,6 @@ describe("EventSchema", () => {
       disposition: "accept",
     };
     expect(EventSchema.parse(ev)).toEqual(ev);
-  });
-
-  it("accepts only fixed card submission result combinations", () => {
-    expect(EventSchema.parse({
-      type: "card_submission_result",
-      commandId: "c1",
-      status: "not_started",
-      reason: "stale_ref",
-    })).toEqual({
-      type: "card_submission_result",
-      commandId: "c1",
-      status: "not_started",
-      reason: "stale_ref",
-    });
-    expect(EventSchema.safeParse({
-      type: "card_submission_result",
-      commandId: "c1",
-      status: "not_started",
-      reason: "submission_attempted",
-    }).success).toBe(false);
   });
 
   it("rejects a dialog with an unknown dialogType", () => {

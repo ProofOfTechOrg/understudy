@@ -1011,17 +1011,32 @@ describe("protocol-v3 command result correlation", () => {
     });
   });
 
-  it("keeps a card submission pending when the result type does not match", async () => {
+  it("keeps a write pending when the result type does not match", async () => {
     const stub = await getSessionStub(crypto.randomUUID());
 
     await runInDurableObject(stub, async (instance: SessionAgent) => {
       setAuthoritative(instance);
       const attempt = seedAttempt(instance, {
         state: "granted",
-        commandType: "submit_card",
+        commandType: "click",
         dryRun: false,
         isWrite: true,
       });
+
+      await instance.onMessage(
+        FAKE_CONNECTION,
+        JSON.stringify({
+          type: "command_result",
+          attemptId: attempt.attemptId,
+          commandId: attempt.commandId,
+          event: {
+            type: "tabs_result",
+            commandId: attempt.commandId,
+            tabs: [],
+          },
+        }),
+      );
+      await expect(commandState(instance, attempt)).resolves.toBe("granted");
 
       await instance.onMessage(
         FAKE_CONNECTION,
@@ -1036,28 +1051,11 @@ describe("protocol-v3 command result correlation", () => {
           },
         }),
       );
-      await expect(commandState(instance, attempt)).resolves.toBe("granted");
-
-      await instance.onMessage(
-        FAKE_CONNECTION,
-        JSON.stringify({
-          type: "command_result",
-          attemptId: attempt.attemptId,
-          commandId: attempt.commandId,
-          event: {
-            type: "card_submission_result",
-            commandId: attempt.commandId,
-            status: "not_started",
-            reason: "card_not_found",
-          },
-        }),
-      );
       await expect(instance.getCommandStatus(attempt.commandId)).resolves.toMatchObject({
         status: "completed",
         event: {
-          type: "card_submission_result",
-          status: "not_started",
-          reason: "card_not_found",
+          type: "action_result",
+          ok: true,
         },
       });
     });

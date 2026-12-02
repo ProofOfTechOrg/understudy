@@ -4,7 +4,6 @@
 
 ### Minor Changes
 
-- Add the extension-local AES-GCM payment-card vault, enrollment UI, exact payment-origin policy, and atomic card submission boundary.
 - Add direct dashboard pairing offers, versioned origin-policy acknowledgement, complete assignment and owned-window reconciliation, suspended-session adoption, and attended idle detach fencing.
 - Remove every cloud-vault and secret-fill interface.
 - Add Stagehand-derived multi-frame AX/DOM capture, bounded semantic caches,

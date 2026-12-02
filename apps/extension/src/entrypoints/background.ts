@@ -28,6 +28,7 @@ import {
   redeemPairingOffer,
 } from "../core/pairing-client";
 import { ReconnectingWs } from "../core/ws-client";
+import { deleteObsoleteDatabase } from "../core/delete-obsolete-database";
 import { ProfileClient } from "../core/profile-client";
 import { WriteJournal, type WriteJournalRecord } from "../core/write-journal";
 import { CdpSession } from "../driver/cdp";
@@ -35,7 +36,6 @@ import { classifyCdpEvent } from "../driver/cdp-events";
 import { errorMessage } from "../events";
 import type {
   AttachedTab,
-  CardVaultSaveResultMsg,
   LogEntry,
   LogLevel,
   LogMsg,
@@ -87,11 +87,6 @@ let attachmentId: string | null = null;
 let pairingState: StateMsg["pairing"];
 let hostingStopRequested = false;
 let hostingStopRequest = 0;
-let cardVaultState: StateMsg["cardVault"] = {
-  aliases: [],
-  approvedOrigins: [],
-  revision: 0,
-};
 
 interface AttendedRuntime {
   dedupe: WriteDedupe;
@@ -138,6 +133,8 @@ function internalRuntime(): AttendedRuntime {
 export default defineBackground({
   type: "module",
   main() {
+    fireAndForget("obsolete database cleanup", deleteObsoleteDatabase);
+
     // Register synchronously (before any await) so the listeners are in place
     // the instant the SW is revived and survive across restarts.
     browser.alarms.onAlarm.addListener(onAlarm);
@@ -167,7 +164,6 @@ export default defineBackground({
       fireAndForget("ensureConnection", ensureConnection);
       fireAndForget("reconcileAttachment", reconcileAttachment);
       fireAndForget("profileClient", () => profileClient.start());
-      fireAndForget("card vault", refreshCardVaultState);
       fireAndForget("pairing recovery", () =>
         recoverPendingPairing(pairingRecoveryRequest),
       );
@@ -197,7 +193,6 @@ async function startStoreRuntime(): Promise<void> {
     browser.storage.local.remove(WS_URL_KEY),
   ]);
   await profileClient.start();
-  await refreshCardVaultState();
 }
 
 // ── WebSocket lifecycle ──────────────────────────────────────────────────────
@@ -1044,43 +1039,6 @@ function handlePanelMsg(msg: PanelMsg, port: Browser.runtime.Port): void {
     });
     return;
   }
-  if (msg.type === "saveCard") {
-    fireAndForget("saveCard", async () => {
-      const saved = await mutateCardVault(() =>
-        profileClient.paymentVault().save(msg.card),
-      );
-      const result: CardVaultSaveResultMsg = saved
-        ? { type: "cardVaultSaveResult", requestId: msg.requestId, ok: true }
-        : {
-            type: "cardVaultSaveResult",
-            requestId: msg.requestId,
-            ok: false,
-            error: "The local card-vault operation failed.",
-          };
-      postToPort(port, result);
-    });
-    return;
-  }
-  if (msg.type === "deleteCard") {
-    fireAndForget("deleteCard", async () => {
-      await mutateCardVault(() => profileClient.paymentVault().delete(msg.alias));
-    });
-    return;
-  }
-  if (msg.type === "deleteCardVault") {
-    fireAndForget("deleteCardVault", async () => {
-      await mutateCardVault(() => profileClient.paymentVault().deleteAll());
-    });
-    return;
-  }
-  if (msg.type === "setPaymentOrigins") {
-    fireAndForget("setPaymentOrigins", async () => {
-      await mutateCardVault(() =>
-        profileClient.paymentVault().setApprovedOrigins(msg.origins).then(() => undefined),
-      );
-    });
-    return;
-  }
   if (__UNDERSTUDY_STORE__) return;
 
   switch (msg.type) {
@@ -1264,52 +1222,9 @@ function buildState(): StateMsg {
         ? { ...profileConfig, unattendedEnabled: false }
         : profileConfig,
     ...(pairingState === undefined ? {} : { pairing: pairingState }),
-    cardVault: {
-      ...cardVaultState,
-      aliases: [...cardVaultState.aliases],
-      approvedOrigins: [...cardVaultState.approvedOrigins],
-    },
     ...(blockedReason === null ? {} : { profileStatusReason: blockedReason }),
     logs: [...logBuffer],
   };
-}
-
-async function refreshCardVaultState(): Promise<void> {
-  try {
-    const summary = await profileClient.paymentVault().summary();
-    cardVaultState = {
-      ...summary,
-      revision: cardVaultState.revision,
-    };
-  } catch {
-    cardVaultState = {
-      aliases: [],
-      approvedOrigins: [],
-      revision: cardVaultState.revision,
-      error: "The local card vault is unavailable. Delete it to create a new key.",
-    };
-  }
-  broadcastState();
-}
-
-async function mutateCardVault(operation: () => Promise<void>): Promise<boolean> {
-  try {
-    await operation();
-    const summary = await profileClient.paymentVault().summary();
-    cardVaultState = {
-      ...summary,
-      revision: cardVaultState.revision + 1,
-    };
-    broadcastState();
-    return true;
-  } catch {
-    cardVaultState = {
-      ...cardVaultState,
-      error: "The local card-vault operation failed.",
-    };
-    broadcastState();
-    return false;
-  }
 }
 
 function pushState(port: Browser.runtime.Port): void {

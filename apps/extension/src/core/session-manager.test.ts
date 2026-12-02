@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "./session-manager";
-import type { SessionRuntime } from "./session-runtime";
 import { ownedWindowBootstrapUrl } from "./owned-window-marker";
 
 const EPOCH = "browser-epoch-1";
@@ -979,7 +978,7 @@ describe("SessionManager cleanup ownership", () => {
     });
   });
 
-  it("withholds the complete control inventory while any assignment is sensitive", async () => {
+  it("releases a window marked sensitive without reattaching to it", async () => {
     const sessionState: Record<string, unknown> = {
       "understudy:assignments": {
         version: 4,
@@ -989,33 +988,6 @@ describe("SessionManager cleanup ownership", () => {
         vacatedLeases: [],
       },
     };
-    installBrowser(
-      sessionState,
-      async () => {
-        throw new Error("tab close failed");
-      },
-      async () => ({ id: ASSIGNMENT.tabId }),
-    );
-    const manager = new SessionManager(
-      () => "https://service.example",
-      () => EPOCH,
-    );
-
-    await manager.restoreSameEpoch();
-
-    expect(manager.controlInventory()).toBeNull();
-  });
-
-  it("keeps control inventory suppressed when the sensitive-state write fails", async () => {
-    const sessionState: Record<string, unknown> = {
-      "understudy:assignments": {
-        version: 4,
-        assignments: [{ ...ASSIGNMENT, policyVersion: 1 }],
-        ownedWindows: [{ ...ASSIGNMENT }],
-        closedOutbox: [],
-        vacatedLeases: [],
-      },
-    };
     const fixture = installBrowser(
       sessionState,
       async () => {
@@ -1027,62 +999,13 @@ describe("SessionManager cleanup ownership", () => {
       () => "https://service.example",
       () => EPOCH,
     );
+
     await manager.restoreSameEpoch();
-    const runtime = (
-      manager as unknown as { byLease: Map<string, SessionRuntime> }
-    ).byLease.get(ASSIGNMENT.leaseId);
-    if (runtime === undefined) throw new Error("restored runtime missing");
-    fixture.sessionSet.mockRejectedValueOnce(new Error("persist failed"));
 
-    await expect(manager.enterSensitive(runtime)).rejects.toThrow("persist failed");
-
-    expect(manager.assignments()).toEqual([
-      expect.objectContaining({ sensitive: true }),
-    ]);
-    expect(manager.controlInventory()).toBeNull();
-  });
-
-  it("persists release intent before closing a sensitive window", async () => {
-    const assignment = { ...ASSIGNMENT, policyVersion: 1 };
-    const sessionState: Record<string, unknown> = {
-      "understudy:assignments": {
-        version: 4,
-        assignments: [assignment],
-        ownedWindows: [assignment],
-        closedOutbox: [],
-        vacatedLeases: [],
-      },
-    };
-    const fixture = installBrowser(
-      sessionState,
-      async () => {},
-      async (tabId) => ({ id: tabId }),
-    );
-    const manager = new SessionManager(
-      () => "https://service.example",
-      () => EPOCH,
-    );
-    await manager.restoreSameEpoch();
-    const runtime = (
-      manager as unknown as { byLease: Map<string, SessionRuntime> }
-    ).byLease.get(ASSIGNMENT.leaseId);
-    if (runtime === undefined) throw new Error("restored runtime missing");
-    await manager.enterSensitive(runtime);
-    const generalCleanup = vi.spyOn(runtime, "beginCleanup");
-    fixture.sessionSet.mockRejectedValueOnce(new Error("release checkpoint failed"));
-
-    await expect(manager.prepareSensitiveComplete(runtime)).rejects.toThrow(
-      "release checkpoint failed",
-    );
-
-    expect(runtime.assignment.cleanupIntent).toBe("release");
-    expect(generalCleanup).not.toHaveBeenCalled();
-    expect(fixture.windowRemove).not.toHaveBeenCalled();
-    await manager.retryCleanup();
     expect(fixture.windowRemove).toHaveBeenCalledWith(ASSIGNMENT.windowId);
-    expect(manager.assignments()).toEqual([]);
-    expect(manager.closureOutbox()).toEqual([
-      expect.objectContaining({ leaseId: ASSIGNMENT.leaseId }),
+    expect(fixture.sendCommand).not.toHaveBeenCalled();
+    expect(manager.assignments()).toEqual([
+      expect.objectContaining({ cleanupIntent: "release" }),
     ]);
   });
 });

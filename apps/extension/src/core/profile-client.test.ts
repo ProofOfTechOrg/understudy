@@ -324,30 +324,6 @@ describe("ProfileClient generation fencing", () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
-  it("sends neither hello nor heartbeat inventory while sensitive mode is active", async () => {
-    installBrowser();
-    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
-    const client = new ProfileClient();
-    const inventory = vi.spyOn(client.sessions, "controlInventory").mockReturnValue(null);
-
-    await client.configure(CONFIG);
-    const first = FakeWebSocket.instances[0];
-    first?.open();
-    expect(first?.sent).toEqual([]);
-    expect(first?.closeCount).toBe(1);
-
-    inventory.mockReturnValue({ assignments: [], ownedWindows: [] });
-    await vi.advanceTimersByTimeAsync(500);
-    const second = FakeWebSocket.instances[1];
-    second?.open();
-    expect(second?.sent).toContainEqual(expect.objectContaining({ type: "device_hello" }));
-
-    inventory.mockReturnValue(null);
-    const sentBeforeHeartbeat = second?.sent.length;
-    await vi.advanceTimersByTimeAsync(22_000);
-    expect(second?.sent).toHaveLength(sentBeforeHeartbeat ?? 0);
-  });
-
   it("treats permanent ticket errors and replacement close as terminal", async () => {
     installBrowser();
     const fetchMock = vi
@@ -1312,8 +1288,8 @@ describe("ProfileClient startup cleanup", () => {
     const hosting = FakeWebSocket.instances[0];
     hosting?.open();
     const closure = {
-      sessionId: "session-payment",
-      leaseId: "lease-payment",
+      sessionId: "session-closed",
+      leaseId: "lease-closed",
       leaseEpoch: 1,
       browserEpoch: EPOCH,
     };

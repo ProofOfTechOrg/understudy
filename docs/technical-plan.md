@@ -29,8 +29,7 @@ version fail closed.
   refs, command delivery, result correlation, and attended attachment state.
 - `AccountAgent` serializes MCP commands per account and binds the OAuth/token
   credential to one active device.
-- The extension owns physical windows and the local card vault. The backend
-  never receives card fields, encrypted records, keys, or masked card data.
+- The extension owns physical windows.
 
 Every MCP request revalidates device revocation and `auth_epoch`; a delayed KV
 grant cleanup cannot keep a revoked browser credential alive.
@@ -163,17 +162,6 @@ Each attended attachment has a UUID. A deliberate or debugger-driven detach
 sends `attended_detached` with the UUID and tab ID. A matching detach enters
 `idle` and clears browser details, tabs, URL, and dialogs. Stale detach frames
 are ignored. Socket loss remains `detached`.
-
-## Local payment cards
-
-The IndexedDB/AES-GCM format, validation, threat boundary, fixed outcome
-contract, and sensitive-mode suppression rules are normative in
-`docs/local-card-vault-security-requirements.md`. Payment handlers are outside
-the generic command router. General policy and local exact payment policy must
-both permit the top-level origin.
-Alias, origin, distinct-ref, and current-generation failures are resolved by a
-non-sensitive preflight. Once sensitive mode is entered, every completion path
-closes the controlled tab.
 
 ## HTTPS and provenance
 

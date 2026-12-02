@@ -44,11 +44,9 @@ Understudy pairs a dedicated Chrome profile with the hosted Understudy service. 
 
 Pairing is approved directly between the Understudy dashboard and the installed extension. The side panel shows device and policy state, controlled-window inventory, connection recovery, an emergency stop, and a local troubleshooting log.
 
-The optional payment-card vault is stored only in this extension's local IndexedDB. Card fields are encrypted with a non-extractable local key and are never sent to the Understudy backend. Card submission requires both the dashboard origin policy and a separate local payment-origin approval. After card data is inserted, Understudy reports only that the outcome is unknown and closes the controlled tab.
+Understudy does not choose tasks or approve actions. Your connected AI client selects bounded semantic page elements and requests actions. Element references are opaque and checked again before use; the extension does not expose selectors or automatically redirect an action to a changed target. You control pairing, allowed origins, API or OAuth connections, and device revocation.
 
-Understudy does not choose tasks or approve actions. Your connected AI client selects bounded semantic page elements and requests actions. Element references are opaque and checked again before use; the extension does not expose selectors or automatically redirect an action to a changed target. You control pairing, allowed origins, local cards, API or OAuth connections, and device revocation.
-
-For ordinary browser work the service may handle controlled-tab URLs and titles, bounded semantic website content, screenshots, dialogs, requested input actions, browser metadata, status, errors, and command results. The extension excludes editable values, raw HTML, selectors, scripts, and arbitrary DOM attributes from semantic results. From payment sensitive-mode entry onward those observation channels are suppressed.
+For browser work the service may handle controlled-tab URLs and titles, bounded semantic website content, screenshots, dialogs, requested input actions, browser metadata, status, errors, and command results. The extension excludes editable values, raw HTML, selectors, scripts, and arbitrary DOM attributes from semantic results.
 
 Use a dedicated Chrome profile. Controlled tabs in one profile share that profile's cookies and browser storage. Chrome's debugger banner is process-wide and cannot be suppressed by an extension.
 ```
@@ -62,7 +60,7 @@ Privacy: `https://understudy.proofof.tech/privacy`
 Single purpose:
 
 ```text
-Pair Chrome with Understudy so an AI client the user authorizes can operate extension-owned tabs only on website origins the user allows, including optional submission of locally encrypted cards on separately approved payment origins.
+Pair Chrome with Understudy so an AI client the user authorizes can operate extension-owned tabs only on website origins the user allows.
 ```
 
 ## Permissions
@@ -70,12 +68,10 @@ Pair Chrome with Understudy so an AI client the user authorizes can operate exte
 - `debugger`: attach CDP only to extension-owned controlled tabs for requested
   page observation and actions.
 - `storage`: retain the device credential and policy state, the physical-window
-  and recovery registry, and the encrypted local card vault with its
-  non-extractable key.
+  and recovery registry.
 - `alarms`: provide a Manifest V3 wake-up backstop for connection recovery,
   policy/inventory reconciliation, and exact controlled-window cleanup.
-- `sidePanel`: pair, show connection and policy state, stop hosting, and manage
-  local cards and payment origins.
+- `sidePanel`: pair, show connection and policy state, and stop hosting.
 - `https://understudy.proofof.tech/*`: receive direct one-time pairing offers,
   request short-lived connect tickets, and exchange validated control/session
   frames over HTTPS and WSS.
@@ -89,21 +85,17 @@ Declare, conservatively:
 
 - Personally identifiable information
 - Authentication information
-- Financial and payment information
 - Web history
 - User activity
 - Website content
 - Personal communications
 
-The local card vault handles payment information even though its plaintext,
-ciphertext, and key do not cross the extension boundary. Do not claim that
-local-only storage removes the category. Confirm the privacy policy states that
-Understudy does not sell data, use it for advertising, or permit routine human
-review.
+Confirm the privacy policy states that Understudy does not sell data, use it
+for advertising, or permit routine human review.
 
 ## Reviewer flow
 
-Do not provide a shared API token, pairing offer, mailbox password, card, or
+Do not provide a shared API token, pairing offer, mailbox password, or
 personal login. The reviewer uses temporary data.
 
 ```text
@@ -113,9 +105,8 @@ personal login. The reviewer uses temporary data.
 4. Choose Pair this browser. The installed extension receives and redeems the one-time offer directly; no code is copied.
 5. Create a browser-bound API token or connect an OAuth-capable MCP client to https://understudy.proofoftech/mcp and select this device at consent.
 6. Ask the client to open https://example.com. The panel reports one controlled window.
-7. Add a synthetic test card in the side panel and approve https://example.com as a payment origin. Card details stay in local encrypted extension storage.
-8. Delete the card. Choose Stop hosting and confirm that the controlled window closes.
-9. Revoke the device in the dashboard. Existing API and OAuth access for that device fails immediately.
+7. Choose Stop hosting and confirm that the controlled window closes.
+8. Revoke the device in the dashboard. Existing API and OAuth access for that device fails immediately.
 
 Chrome's debugger banner is process-wide. Dismissing it can detach a controlled tab and does not identify which tab is controlled.
 ```

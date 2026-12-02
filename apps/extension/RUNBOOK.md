@@ -3,9 +3,8 @@
 # Verify the Understudy extension in Chrome
 
 This runbook covers the protocol-3 extension, pairing, policy reconciliation,
-owned-window recovery, and the extension-local payment-card vault. Use a
-dedicated Chrome profile. Chrome's debugger banner is process-wide and cannot
-be suppressed; dismissing it can detach a controlled tab.
+and owned-window recovery. Use a dedicated Chrome profile. Dismissing Chrome's
+process-wide debugger banner can detach a controlled tab.
 
 ## Automated gate
 
@@ -23,11 +22,8 @@ pnpm --filter @understudy/extension zip:store
 ```
 
 `test:e2e` uses local Chrome and the existing `ws` package. It loads the store
-build, exercises bounded semantic discovery across large pages, frames, and
-shadow DOM, then exercises the real panel message boundary and IndexedDB. It
-verifies a non-extractable persisted key and encrypted record, reloads the
-extension, and deletes the vault. No card marker may appear in protocol frames,
-network, console, exception, storage, journal, or ordinary log output.
+build, configures hosting through the side panel, and exercises bounded
+semantic discovery across large pages, frames, and shadow DOM.
 
 ## Verify semantic discovery
 
@@ -49,11 +45,8 @@ network, console, exception, storage, journal, or ordinary log output.
    target-changed reason and must never dispatch to a replacement.
 8. Evict the extension worker. Old cursors must return `cursor_expired`; old
    refs must not revive from the persisted generation.
-9. Confirm editable, password, and synthetic card values never appear in
+9. Confirm editable and password values never appear in
    protocol events, WSS, MCP output, logs, journals, storage, or analytics.
-10. Enter payment sensitive mode. Semantic capture, find, inspect,
-    continuation, screenshots, page-derived errors, and automatic retry remain
-    unavailable before any page data is read.
 
 ## Load the release build
 
@@ -129,31 +122,6 @@ The extension must send the current attachment UUID and tab ID. The backend
 enters `idle`, clears browser data, tabs, URL, and dialogs, and ignores a stale
 detach from an older attachment. Socket loss remains `detached`.
 
-## Enroll and submit a synthetic card
-
-Use test data only.
-
-1. In the side panel, add a card alias containing only letters, digits, `.`,
-   `_`, or `-`. The alias must contain no card digits.
-2. Confirm invalid Luhn data, expired dates, and a CVV outside three or four
-   digits are rejected before storage.
-3. Save a valid synthetic card. Confirm the form is cleared.
-4. Add the checkout's exact top-level origin to the local payment-origin list.
-5. Open a session whose general policy includes the same origin.
-6. Call `browser_list_cards`. It may return only aliases and approved origins.
-7. Snapshot the form and map distinct refs for PAN, combined or split expiry,
-   CVV, optional cardholder name, and submit.
-8. Call `browser_submit_card` once. From sensitive-mode entry onward, no
-   snapshot, screenshot, dialog, URL, title, tab metadata, page error, console,
-   network artifact, generic command, clipboard, download, or arbitrary log may
-   escape. The payment tab closes on every exit path.
-9. A failure before any card byte is inserted returns `not_started`. Any later
-   result is `outcome_unknown`, including a completed submit. Never retry the
-   latter automatically or inspect the destroyed tab for approval.
-10. Delete the card, then delete the whole vault. Repeating deletion must be
-    harmless. Losing the key while records exist must fail closed as key loss,
-    not silently create a new key.
-
 ## Network-blip diagnosis
 
 Run `scripts/network-blip-harness.sh` from the repository root. The credential
@@ -188,8 +156,7 @@ Do not add a secondary control origin. Use the result table in
 
 Record the source SHA, extension version, browser version, device ID, policy
 version, session/lease fences, observed timestamps, and fixed outcome enums.
-Keep card data, raw credentials, and raw outage evidence outside Git.
+Keep raw credentials and raw outage evidence outside Git.
 
-Release only when automated checks pass, the physical-window and sensitive-mode
-negative paths pass in real Chrome, and all three independent review lanes are
-clean.
+Release only when automated checks pass, the physical-window negative paths
+pass in real Chrome, and all three independent review lanes are clean.

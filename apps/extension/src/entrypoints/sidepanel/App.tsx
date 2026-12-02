@@ -9,9 +9,7 @@ import type {
   ProfileBlockReason,
   SwMsg,
 } from "../../messaging";
-import type { PaymentCardInput } from "../../payment/card-validation";
 import { DASHBOARD_URL, PRIVACY_URL } from "../../service-origin";
-import { CardSaveRequests, commitCardEnrollment } from "./card-save";
 
 const SUPPORT_URL = "https://github.com/ProofOfTechOrg/understudy/issues";
 const RECONNECT_DELAY_MS = 500;
@@ -27,16 +25,6 @@ type HostStatus =
 export function App(): ReactElement {
   const [swState, setSwState] = useState<StateSnapshot | null>(null);
   const portRef = useRef<Browser.runtime.Port | null>(null);
-  const cardSaveRequestsRef = useRef<CardSaveRequests | null>(null);
-  if (cardSaveRequestsRef.current === null) {
-    cardSaveRequestsRef.current = new CardSaveRequests((message) => {
-      const port = portRef.current;
-      if (port === null) {
-        throw new Error("The background service is reconnecting. Try again.");
-      }
-      port.postMessage(message);
-    });
-  }
 
   const send = (msg: PanelMsg): void => {
     try {
@@ -56,9 +44,7 @@ export function App(): ReactElement {
       portRef.current = port;
       port.onMessage.addListener((raw) => {
         const msg = raw as SwMsg;
-        if (msg.type === "cardVaultSaveResult") {
-          cardSaveRequestsRef.current?.settle(msg);
-        } else if (msg.type === "state") {
+        if (msg.type === "state") {
           setSwState(msg);
         } else {
           setSwState((previous) =>
@@ -70,9 +56,6 @@ export function App(): ReactElement {
       });
       port.onDisconnect.addListener(() => {
         if (portRef.current === port) portRef.current = null;
-        cardSaveRequestsRef.current?.rejectAll(
-          "The background service disconnected before the card was saved. Review the form and try again.",
-        );
         if (disposed) return;
         reconnectTimer = setTimeout(connect, RECONNECT_DELAY_MS);
       });
@@ -83,9 +66,6 @@ export function App(): ReactElement {
     return () => {
       disposed = true;
       clearTimeout(reconnectTimer);
-      cardSaveRequestsRef.current?.rejectAll(
-        "The side panel closed before the card was saved.",
-      );
       portRef.current?.disconnect();
       portRef.current = null;
     };
@@ -201,12 +181,6 @@ export function App(): ReactElement {
         </button>
       </section>
 
-      <CardVaultPanel
-        vault={swState?.cardVault ?? null}
-        save={(card) => cardSaveRequestsRef.current!.save(card)}
-        send={send}
-      />
-
       {__UNDERSTUDY_STORE__ ? null : (
         <InternalTools
           state={swState}
@@ -227,178 +201,6 @@ export function App(): ReactElement {
         </a>
       </footer>
     </main>
-  );
-}
-
-function CardVaultPanel({
-  vault,
-  save,
-  send,
-}: {
-  vault: StateSnapshot["cardVault"] | null;
-  save: (card: PaymentCardInput) => Promise<void>;
-  send: (message: PanelMsg) => void;
-}): ReactElement {
-  const [isSaving, setIsSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const savingRef = useRef(false);
-
-  const saveCard = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
-    event.preventDefault();
-    if (savingRef.current) return;
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    const card = {
-      alias: String(data.get("alias") ?? ""),
-      cardholderName: String(data.get("cardholderName") ?? ""),
-      pan: String(data.get("pan") ?? ""),
-      expiryMonth: String(data.get("expiryMonth") ?? ""),
-      expiryYear: String(data.get("expiryYear") ?? ""),
-      cvv: String(data.get("cvv") ?? ""),
-    };
-    savingRef.current = true;
-    setIsSaving(true);
-    setSaveError(null);
-    try {
-      await commitCardEnrollment(card, save, () => form.reset());
-    } catch (cause) {
-      setSaveError(
-        cause instanceof Error
-          ? cause.message
-          : "The local card-vault operation failed.",
-      );
-    } finally {
-      savingRef.current = false;
-      setIsSaving(false);
-    }
-  };
-
-  const saveOrigins = (event: FormEvent<HTMLFormElement>): void => {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    const origins = String(data.get("paymentOrigins") ?? "")
-      .split(/\r?\n/)
-      .map((origin) => origin.trim())
-      .filter((origin) => origin.length > 0);
-    send({ type: "setPaymentOrigins", origins });
-  };
-
-  const deleteVault = (): void => {
-    if (
-      window.confirm(
-        "Delete every local card, the encryption key, and payment origins? Recovery is impossible.",
-      )
-    ) {
-      send({ type: "deleteCardVault" });
-    }
-  };
-
-  return (
-    <section className="card vault-card">
-      <div className="section-heading">
-        <div>
-          <p className="section-index">03 / Local cards</p>
-          <h2>Payment vault</h2>
-        </div>
-        <span className="vault-local">This device</span>
-      </div>
-      <p className="card-intro">
-        Card values and the non-exportable encryption key stay inside this
-        extension. Only aliases are exposed to an authorized agent.
-      </p>
-      {saveError === null && vault?.error === undefined ? null : (
-        <p className="warning" role="status">{saveError ?? vault?.error}</p>
-      )}
-      <form className="enrollment-form" onSubmit={saveCard} autoComplete="off">
-        <label>
-          <span>Alias</span>
-          <input name="alias" required maxLength={64} placeholder="travel-card" />
-        </label>
-        <label>
-          <span>Cardholder name</span>
-          <input name="cardholderName" maxLength={128} />
-        </label>
-        <label>
-          <span>Card number</span>
-          <input
-            name="pan"
-            required
-            inputMode="numeric"
-            pattern="[0-9 -]{12,25}"
-            autoComplete="off"
-          />
-        </label>
-        <div className="vault-field-row">
-          <label>
-            <span>Month</span>
-            <input name="expiryMonth" required inputMode="numeric" placeholder="MM" />
-          </label>
-          <label>
-            <span>Year</span>
-            <input name="expiryYear" required inputMode="numeric" placeholder="YYYY" />
-          </label>
-          <label>
-            <span>CVV</span>
-            <input
-              name="cvv"
-              required
-              inputMode="numeric"
-              pattern="[0-9]{3,4}"
-              maxLength={4}
-              autoComplete="off"
-            />
-          </label>
-        </div>
-        <button className="button button-primary" type="submit" disabled={isSaving}>
-          {isSaving ? "Encrypting card…" : "Encrypt card locally"}
-        </button>
-      </form>
-
-      <div className="vault-aliases">
-        <p className="section-index">Saved aliases</p>
-        {vault === null || vault.aliases.length === 0 ? (
-          <p className="privacy-note">No local cards enrolled.</p>
-        ) : (
-          <ul>
-            {vault.aliases.map((alias) => (
-              <li key={alias}>
-                <code>{alias}</code>
-                <button
-                  className="button button-danger button-compact"
-                  type="button"
-                  onClick={() => send({ type: "deleteCard", alias })}
-                >
-                  Delete
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-
-      <form className="enrollment-form vault-origins" onSubmit={saveOrigins}>
-        <label>
-          <span>Approved payment origins</span>
-          <textarea
-            key={vault?.revision ?? 0}
-            name="paymentOrigins"
-            defaultValue={vault?.approvedOrigins.join("\n") ?? ""}
-            placeholder="https://checkout.example.com"
-          />
-        </label>
-        <button className="button button-secondary" type="submit">
-          Save payment origins
-        </button>
-      </form>
-      <p className="privacy-note">
-        CVV is persisted by design. There is no backup, export, recovery, or
-        payment-status inspection. Approved origins and the controlling agent
-        are inside this feature’s trust boundary.
-      </p>
-      <button className="button button-danger stop-button" type="button" onClick={deleteVault}>
-        Delete entire local vault
-      </button>
-    </section>
   );
 }
 

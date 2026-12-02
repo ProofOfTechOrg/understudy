@@ -316,22 +316,4 @@ describe("CdpSession semantic results", () => {
       reason: "snapshot_expired",
     });
   });
-
-  it("rejects every semantic read before touching page data in sensitive mode", async () => {
-    const sendCommand = semanticBrowser();
-    const session = await CdpSession.create(7, "semantic");
-    session.pinSensitiveOrigin("https://example.test");
-
-    await expect(
-      session.captureElements("snapshot", "viewport", "interactive", 80, false),
-    ).resolves.toMatchObject({ status: "error", reason: "sensitive_mode" });
-    await expect(
-      session.findElements("find", "Pay", [], "contains", false, 20),
-    ).resolves.toMatchObject({ status: "error", reason: "sensitive_mode" });
-    await expect(session.inspectElements("inspect", "ref", 3, 80, false))
-      .resolves.toMatchObject({ status: "error", reason: "sensitive_mode" });
-    await expect(session.continueElements("next", "0".repeat(32)))
-      .resolves.toMatchObject({ status: "error", reason: "sensitive_mode" });
-    expect(sendCommand).not.toHaveBeenCalled();
-  });
 });

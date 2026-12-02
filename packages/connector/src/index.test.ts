@@ -513,21 +513,15 @@ describe("service bridge hardening", () => {
 });
 
 describe("write-classification sync with @understudy/protocol", () => {
-  // Payment submission is intentionally MCP-only. The public connector gates
-  // every other protocol write.
   type GatedActionType = ActInput["action"]["type"];
-  type ExpectedGatedActionType = Exclude<WriteCommandType, "submit_card">;
   type MutuallyAssignable<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
-  const actGateMatchesProtocol: MutuallyAssignable<GatedActionType, ExpectedGatedActionType> = true;
+  const actGateMatchesProtocol: MutuallyAssignable<GatedActionType, WriteCommandType> = true;
 
   it("act's runtime schema gates the same set the types promise", () => {
     // #given the literal action types the act schema actually accepts
     const gated = new Set(actInput.shape.action.options.map((option) => option.shape.type.value));
 
-    // #then they are exactly protocol WRITE_COMMAND_TYPES minus submit_card
-    const expected = new Set<string>(
-      WRITE_COMMAND_TYPES.filter((type) => type !== "submit_card"),
-    );
+    const expected = new Set<string>(WRITE_COMMAND_TYPES);
     expect(gated).toEqual(expected);
     expect(actGateMatchesProtocol).toBe(true);
   });

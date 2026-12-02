@@ -22,8 +22,8 @@ Protocol 1 and 2 may retain non-secret attended reads during transition. The ret
 
 | Command | Class |
 |---|---|
-| `snapshot`, `capture_elements`, `find_elements`, `inspect_elements`, `continue_elements`, `get_tabs`, `list_cards`, `wait`, `resolve_ref` | Read |
-| `click`, `type`, `submit_card`, `key`, `navigate`, `scroll`, `switch_tab` | Write |
+| `snapshot`, `capture_elements`, `find_elements`, `inspect_elements`, `continue_elements`, `get_tabs`, `wait`, `resolve_ref` | Read |
+| `click`, `type`, `key`, `navigate`, `scroll`, `switch_tab` | Write |
 
 Use `isWriteCommand` or `WRITE_COMMAND_TYPES`; do not maintain a second classification. `resolve_ref` is internal.
 
@@ -48,51 +48,6 @@ successful action and must not be parsed as a selector.
 prior capture. Otherwise the extension returns a normal snapshot with
 `delta.applied: false`. Cursors are opaque, memory-only, expire after ten
 minutes, and never trigger a capture.
-
-## Submit a local card
-
-The extension-local vault exposes only these protocol-3 commands:
-
-```typescript
-type ListCards = {
-  type: "list_cards";
-  commandId: string;
-};
-
-type SubmitCard = {
-  type: "submit_card";
-  commandId: string;
-  cardAlias: string;
-  numberRef: string;
-  expiry:
-    | { kind: "combined"; ref: string }
-    | { kind: "split"; monthRef: string; yearRef: string };
-  cvvRef: string;
-  cardholderNameRef?: string;
-  submitRef: string;
-};
-```
-
-Aliases match `[A-Za-z0-9._-]` and are 1–64 characters. Local enrollment also refuses aliases containing card-number digit runs.
-
-`cards_result` returns aliases and locally approved exact origins. It never returns a PAN, masked PAN, expiration, CVV, cardholder name, ciphertext, or key material.
-
-`card_submission_result` is fixed:
-
-```typescript
-{
-  status: "not_started" | "outcome_unknown";
-  reason:
-    | "card_not_found"
-    | "origin_not_approved"
-    | "stale_ref"
-    | "invalid_mapping"
-    | "input_failed"
-    | "submission_attempted";
-}
-```
-
-`not_started` means no card byte may have been inserted. Once insertion may have begun, the result is `outcome_unknown`; callers must not retry automatically or infer payment approval.
 
 ## Handle write frames
 
@@ -129,7 +84,6 @@ Attended hello frames carry an attachment incarnation UUID. `attended_detached` 
 | Field | Limit |
 |---|---:|
 | IDs | 128 characters |
-| Card aliases | 64 characters |
 | Refs and key specifications | 256 characters |
 | URLs | 8 KiB |
 | `type.text` | 64 KiB |
@@ -148,7 +102,7 @@ Schemas reject oversized or unknown fields. Transport code rejects oversized fra
 
 ## Version history
 
-- **0.9.0 / protocol 3**: cloud-secret hard cut, local-card commands, bounded semantic elements, fixed action failures, device policy acknowledgement, physical-window inventory, suspended adoption, and attended idle
+- **0.9.0 / protocol 3**: cloud-secret hard cut, bounded semantic elements, fixed action failures, device policy acknowledgement, physical-window inventory, suspended adoption, and attended idle
 - **0.8.0**: durable device-control closure acknowledgements
 - **0.7.0**: protocol 2 write safety, unattended control, strict bounds, and command polling
 - **0.6.0**: target-bound snapshots and refs

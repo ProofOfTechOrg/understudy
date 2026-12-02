@@ -22,8 +22,6 @@ The package requires Node 22 or newer. `@proofoftech/breakwater` and `@mastra/co
 
 The cloud-vault `fillCredential` connector and `fill_secret` command are removed. Do not route credentials through `act` and `type.text`.
 
-Payment cards are available only through the hosted MCP server’s extension-local `browser_list_cards` and `browser_submit_card` tools. They are deliberately outside the generic connector command router.
-
 ## Create connectors
 
 Use durable stores on Cloudflare. In-memory idempotency and rate-limit stores do not survive isolate replacement.

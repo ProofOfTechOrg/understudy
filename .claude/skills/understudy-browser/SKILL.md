@@ -1,6 +1,6 @@
 ---
 name: understudy-browser
-description: Drive the user's real, logged-in Chrome through Understudy MCP: open sessions, find and inspect bounded semantic elements, click, type non-sensitive text, submit an extension-local payment card, and diagnose device or origin-policy failures.
+description: Drive the user's real, logged-in Chrome through Understudy MCP: open sessions, find and inspect bounded semantic elements, click, type non-sensitive text, and diagnose device or origin-policy failures.
 ---
 
 # Drive a real browser with Understudy
@@ -46,10 +46,6 @@ include `https://www.example.com`. Dashboard edits are pushed to the device:
 removals fence affected sessions immediately; additions become usable after
 the extension acknowledges the new policy. Re-pairing is not required.
 
-Payment origins are a second, extension-local allowlist. A card can be used
-only when both the general session policy and the local payment policy permit
-the exact top-level origin.
-
 ## Browser loop
 
 ```text
@@ -79,32 +75,16 @@ validation. Never invent, parse, or modify a ref.
 Commands are serialized per account. Do not issue browser actions in parallel.
 If a result is pending, use `browser_get_result`; do not resubmit the action.
 
-## Sensitive data and payments
+## Sensitive data
 
-`browser_type` is for non-sensitive text only. Never send passwords, API keys,
-payment-card data, or government identifiers through it. Understudy has no
-server-side secret vault and no generic credential-fill tool.
+`browser_type` is for non-sensitive text only. NEVER send passwords, API keys,
+card numbers, card security codes, other credentials, or government identifiers
+through it. Understudy has no server-side secret vault and no generic
+credential-fill tool.
 
-Cards are enrolled, edited, and deleted only in the extension side panel. The
-model can see aliases and approved payment origins through
-`browser_list_cards`; PAN, expiry, CVV, ciphertext, masked card data, and key
-material never leave the extension.
-
-To submit a card:
-
-1. Snapshot the checkout form.
-2. Map distinct refs for number, expiry, CVV, optional cardholder name, and the
-   submit control.
-3. Call `browser_submit_card` once with the local alias and those refs.
-4. Treat `outcome_unknown` as final. Never retry it automatically and never
-   inspect the destroyed payment tab to infer approval. A fresh session may
-   inspect a separate receipt or order-status page.
-
-`not_started` means no card byte was inserted. Take a fresh snapshot before a
-manual retry. Once any byte is inserted, every result is `outcome_unknown`.
-
-Stop before any other irreversible action: purchase, send, delete, publish, or
-an OAuth grant. Obtain the user's explicit approval for that exact action.
+Stop before any irreversible action, including a purchase, message, deletion,
+publication, or OAuth grant. Obtain the user's explicit approval for that exact
+action.
 
 ## Failure handling
 
@@ -114,7 +94,6 @@ an OAuth grant. Obtain the user's explicit approval for that exact action.
 | Device offline or unavailable | Chrome is closed, reconciling policy/inventory, or the extension is disconnected | Ask the user to open Chrome and check the side panel; use `browser_status`. |
 | At capacity | Other active sessions hold the device's slots | Ask the user to close another controlled session. |
 | Origin refused | The exact origin is absent from current session/device policy | Ask the user to edit dashboard origins and wait for policy acknowledgement. |
-| Payment origin refused | General policy or extension-local payment policy is missing the exact origin | Ask the user to update the relevant policy; do not bypass it. |
 | Stale ref | Navigation or a newer snapshot invalidated the ref | Snapshot again and remap. |
 | Command still running | The original request remains authoritative | Use `browser_get_result`. |
 | OUTCOME UNKNOWN | The write may have executed | Never retry automatically; observe later from a fresh safe context. |
@@ -131,7 +110,5 @@ an OAuth grant. Obtain the user's explicit approval for that exact action.
 | `browser_navigate`, `browser_click`, `browser_type` | General navigation and non-sensitive input |
 | `browser_press_key`, `browser_scroll`, `browser_wait` | Interaction and waiting |
 | `browser_get_result` | Collect a pending command without retrying it |
-| `browser_list_cards` | Return local aliases and exact payment origins only |
-| `browser_submit_card` | Atomic local-card fill and submit with fixed outcomes |
 
 There is no `browser_fill_secret` or `browser_list_secrets` tool.

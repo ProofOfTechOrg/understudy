@@ -131,7 +131,7 @@ export function privacyPage(): Fragment {
 
 <div class="card">
   <h2>Local extension storage</h2>
-  <p>The extension stores device credentials, profile configuration, and locally encrypted payment-card records in extension-owned storage. Card plaintext, ciphertext, and encryption keys are not sent to the service. Browser-session storage may contain lease assignments, owned-window identifiers, recovery state, write-journal status, and pending dialog records.</p>
+  <p>The extension stores device credentials and profile configuration in extension-owned storage. Browser-session storage may contain lease assignments, owned-window identifiers, recovery state, write-journal status, and pending dialog records.</p>
   <p>The extension does not persist command bodies, typed text, secret plaintext, secret references, screenshots, accessibility trees, or general navigation history in local extension storage. A pending dialog record includes the page URL where the dialog appeared until the service acknowledges that record.</p>
 </div>
 

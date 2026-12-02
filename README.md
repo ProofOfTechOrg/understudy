@@ -13,7 +13,7 @@ Read [`docs/technical-plan.md`](docs/technical-plan.md) for the architecture, sa
 | `packages/protocol` | Published Zod 4 command, event, control-frame, and status contracts |
 | `packages/connector` | Published Breakwater connectors for browser observation and governed non-secret actions |
 | `apps/backend` | Hono Worker, session and device Agents, tenant coordinator, quotas, and telemetry |
-| `apps/extension` | WXT and React extension with attended control, two-session unattended hosting, and a local payment-card vault |
+| `apps/extension` | WXT and React extension with attended control and two-session unattended hosting |
 | `apps/cdp-spike` | Historical Manifest V3 CDP capability harness |
 
 `@understudy/protocol@0.8.0` and `@understudy/connector@0.5.1` are the current published versions. The pending coordinated changeset releases protocol 0.9.0 and connector 0.6.0; a local build does not publish them.
@@ -31,7 +31,7 @@ Understudy never:
 - Records video, GIF, Document Object Model history, or session content
 - Replaces consumer approval or durable audit
 
-Protocol 3 provides at-most-once write execution with explicit pending and unknown outcomes. It removes the cloud secret oracle. Payment cards remain encrypted inside the extension and are submitted through a dedicated sensitive boundary that returns no page-derived result.
+Protocol 3 provides at-most-once write execution with explicit pending and unknown outcomes. It removes the cloud secret oracle.
 
 ## Develop the repository
 

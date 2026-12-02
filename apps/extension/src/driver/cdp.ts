@@ -214,8 +214,6 @@ export class CdpSession {
   // in order instead of racing to overwrite browser.storage.session.
   private genPersistChain: Promise<unknown> = Promise.resolve();
   private allowedOrigins: Set<string> | null = null;
-  private sensitiveOrigin: string | null = null;
-  private sensitiveSubmissionArmed = false;
   private semanticCache: SemanticCache | null = null;
   private deltaBaseline: SemanticCache | null = null;
   private readonly cursors = new Map<string, ElementCursor>();
@@ -310,8 +308,6 @@ export class CdpSession {
 
   async detach(): Promise<void> {
     this.enabled = false;
-    this.sensitiveOrigin = null;
-    this.sensitiveSubmissionArmed = false;
     this.frameSessions.clear();
     this.frameParents.clear();
     this.semanticCache = null;
@@ -556,9 +552,7 @@ export class CdpSession {
     const url = event.request?.url;
     if (
       isMainDocument &&
-      (typeof url !== "string" ||
-        !this.isAllowedTopLevelUrl(url) ||
-        !this.isSensitiveTopLevelUrl(url))
+      (typeof url !== "string" || !this.isAllowedTopLevelUrl(url))
     ) {
       await this.send("Fetch.failRequest", {
         requestId: event.requestId,
@@ -580,20 +574,6 @@ export class CdpSession {
     }
   }
 
-  pinSensitiveOrigin(origin: string): void {
-    this.sensitiveOrigin = origin;
-    this.sensitiveSubmissionArmed = false;
-  }
-
-  async stopPendingSensitiveNavigation(expectedOrigin: string): Promise<boolean> {
-    await this.send("Page.stopLoading");
-    try {
-      return new URL((await this.mainFrameIdentity()).url).origin === expectedOrigin;
-    } catch {
-      return false;
-    }
-  }
-
   async reconcile(): Promise<void> {
     this.enabled = false;
     await this.enableDomains();
@@ -610,144 +590,6 @@ export class CdpSession {
     if (!ref.startsWith(prefix)) return null;
     const record = this.refs.get(ref);
     return record?.generation === this.generation ? record : null;
-  }
-
-  hasCurrentRefs(refs: readonly string[]): boolean {
-    return refs.every((ref) => this.resolveRef(ref) !== null);
-  }
-
-  preflightSensitiveRefs(
-    fieldRefs: readonly string[],
-    submitRef: string,
-  ): Promise<boolean> {
-    return this.enqueue(async () => {
-      for (const ref of fieldRefs) {
-        const record = this.resolveRef(ref);
-        if (record === null || !(await this.validateRef(record, "type")).ok) {
-          return false;
-        }
-      }
-      const submit = this.resolveRef(submitRef);
-      return submit !== null && (await this.validateRef(submit, "click")).ok;
-    });
-  }
-
-  submitSensitiveFields(
-    fields: ReadonlyArray<{ ref: string; text: string }>,
-    submitRef: string,
-    expectedOrigin: string,
-    onBeforeInsert: () => void,
-    onBeforeSubmit: () => void,
-    canBeginInsertion: () => boolean | Promise<boolean> = () => true,
-  ): Promise<{
-    stale: boolean;
-    originMismatch: boolean;
-    cardBytesMayHaveBeenInserted: boolean;
-    submissionAttempted: boolean;
-    insertionRefused?: true;
-  }> {
-    return this.enqueue(async () => {
-      const expectedGeneration = this.generation;
-      const resolvedFields = fields.map((field) => ({
-        ...field,
-        record: this.resolveRef(field.ref),
-      }));
-      const submitRecord = this.resolveRef(submitRef);
-      if (
-        resolvedFields.some((field) => field.record === null) ||
-        submitRecord === null
-      ) {
-        return {
-          stale: true,
-          originMismatch: false,
-          cardBytesMayHaveBeenInserted: false,
-          submissionAttempted: false,
-        };
-      }
-      let currentOrigin: string;
-      try {
-        currentOrigin = new URL((await this.mainFrameIdentity()).url).origin;
-      } catch {
-        currentOrigin = "";
-      }
-      if (currentOrigin !== expectedOrigin) {
-        return {
-          stale: false,
-          originMismatch: true,
-          cardBytesMayHaveBeenInserted: false,
-          submissionAttempted: false,
-        };
-      }
-      let cardBytesMayHaveBeenInserted = false;
-      let submissionAttempted = false;
-      try {
-        for (const field of resolvedFields) {
-          if (this.generation !== expectedGeneration) break;
-          await this.focus(
-            field.record!.backendNodeId,
-            field.record!.debuggerSessionId,
-          );
-          await this.dispatchKey(
-            parseKeys("Ctrl+a"),
-            field.record!.debuggerSessionId,
-          );
-          if (this.generation !== expectedGeneration) break;
-          if (!cardBytesMayHaveBeenInserted && !(await canBeginInsertion())) {
-            return {
-              stale: false,
-              originMismatch: false,
-              cardBytesMayHaveBeenInserted: false,
-              submissionAttempted: false,
-              insertionRefused: true,
-            };
-          }
-          cardBytesMayHaveBeenInserted = true;
-          onBeforeInsert();
-          await this.sendInSession(
-            "Input.insertText",
-            { text: field.text },
-            field.record!.debuggerSessionId,
-          );
-        }
-        if (
-          this.generation !== expectedGeneration ||
-          resolvedFields.length === 0 ||
-          !cardBytesMayHaveBeenInserted
-        ) {
-          return {
-            stale: !cardBytesMayHaveBeenInserted,
-            originMismatch: false,
-            cardBytesMayHaveBeenInserted,
-            submissionAttempted: false,
-          };
-        }
-        submissionAttempted = true;
-        this.sensitiveSubmissionArmed = true;
-        onBeforeSubmit();
-        await this.dispatchClick(
-          submitRecord.backendNodeId,
-          submitRecord.debuggerSessionId,
-        );
-      } catch {
-        // The fixed result exposes only whether insertion or submission may have started.
-      }
-      return {
-        stale: false,
-        originMismatch: false,
-        cardBytesMayHaveBeenInserted,
-        submissionAttempted,
-      };
-    });
-  }
-
-  private isSensitiveTopLevelUrl(value: string): boolean {
-    if (this.sensitiveOrigin === null) return true;
-    if (!this.sensitiveSubmissionArmed) return false;
-    try {
-      return new URL(value).origin === this.sensitiveOrigin;
-    } catch {
-      return false;
-    }
   }
 
   invalidateRefsForSessionChange(nextScopeId: string = crypto.randomUUID()): Promise<void> {
@@ -1401,9 +1243,6 @@ export class CdpSession {
     return this.run(
       commandId,
       async () => {
-        if (this.sensitiveOrigin !== null) {
-          return this.semanticFailure(commandId, "snapshot", "sensitive_mode");
-        }
         try {
           const { cache, previous } = await this.captureFreshSemantic(
             scope,
@@ -1480,9 +1319,6 @@ export class CdpSession {
     return this.run(
       commandId,
       async () => {
-        if (this.sensitiveOrigin !== null) {
-          return this.semanticFailure(commandId, "find", "sensitive_mode");
-        }
         try {
           const cache =
             this.semanticCache ??
@@ -1519,9 +1355,6 @@ export class CdpSession {
     return this.run(
       commandId,
       async () => {
-        if (this.sensitiveOrigin !== null) {
-          return this.semanticFailure(commandId, "inspect", "sensitive_mode");
-        }
         const cache = this.semanticCache;
         if (cache === null) {
           return this.semanticFailure(commandId, "inspect", "snapshot_expired");
@@ -1560,9 +1393,6 @@ export class CdpSession {
     return this.run(
       commandId,
       async () => {
-        if (this.sensitiveOrigin !== null) {
-          return this.semanticFailure(commandId, "next", "sensitive_mode");
-        }
         if (!/^[0-9a-f]{32}$/.test(token)) {
           return this.semanticFailure(commandId, "next", "invalid_cursor");
         }
@@ -1782,9 +1612,6 @@ export class CdpSession {
     return this.run(
       commandId,
       async () => {
-        if (this.sensitiveOrigin !== null) {
-          return this.actionFailure(commandId, "sensitive_mode", true, false);
-        }
         const { captured, url } = await this.captureStableSnapshot(deadlineAt, () =>
           this.send<Protocol.Page.CaptureScreenshotResponse>(
             "Page.captureScreenshot",

@@ -20,7 +20,6 @@ import {
   withRequestDeadline,
 } from "./request-deadline";
 import { ReconnectingWs } from "./ws-client";
-import type { CardVault } from "../payment/card-vault";
 
 const BROWSER_EPOCH_KEY = "understudy:browserEpoch";
 const STAGED_CONFIG_KEY = "understudy:stagedProfile";
@@ -234,10 +233,6 @@ export class ProfileClient {
       stored[CREDENTIAL_REVOKED_KEY] !== true &&
       samePairingAuthority(active, normalizeProfileConfig(expected))
     );
-  }
-
-  paymentVault(): CardVault {
-    return this.sessions.paymentVault();
   }
 
   configure(config: ProfileConfig): Promise<void> {
@@ -676,14 +671,6 @@ export class ProfileClient {
         },
         onOpen: () => {
           if (!this.isPeerCurrent(attempt, peer)) return;
-          const inventory = this.sessions.controlInventory();
-          if (inventory === null) {
-            peer.stop();
-            if (this.control === peer) this.control = null;
-            if (this.controlAttempt === attempt) this.controlAttempt = null;
-            this.scheduleRetry(attempt);
-            return;
-          }
           this.ticketBackoffMs = TICKET_BACKOFF_BASE_MS;
           this.setStatus("connected");
           if (
@@ -701,6 +688,7 @@ export class ProfileClient {
             return;
           }
           attempt.helloSent = true;
+          const inventory = this.sessions.controlInventory();
           peer.send({
             type: "device_hello",
             protocolVersion: PROTOCOL_VERSION,
@@ -763,15 +751,13 @@ export class ProfileClient {
           }
           if (!attempt.helloSent) return null;
           const inventory = this.sessions.controlInventory();
-          return inventory === null
-            ? null
-            : {
-                type: "heartbeat",
-                deviceId: config.deviceId,
-                browserEpoch: this.epoch,
-                assignments: inventory.assignments,
-                ownedWindows: inventory.ownedWindows,
-              };
+          return {
+            type: "heartbeat",
+            deviceId: config.deviceId,
+            browserEpoch: this.epoch,
+            assignments: inventory.assignments,
+            ownedWindows: inventory.ownedWindows,
+          };
         },
       },
       DEVICE_CONTROL_FRAME_MAX_BYTES,

@@ -7,7 +7,6 @@
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import type { Event } from "@understudy/protocol";
 import type {
   AccountAgent,
   McpActorRef,
@@ -124,7 +123,7 @@ async function callTool(
 }
 
 describe("MCP tool catalog over streamable HTTP", () => {
-  it("lists exactly the 17 designed tools with input and output schemas", async () => {
+  it("lists exactly the 15 designed tools with input and output schemas", async () => {
     const minted = await mintUserToken();
     const sessionId = await mcpHandshake(minted.token);
     const res = await mcpPost(
@@ -137,14 +136,13 @@ describe("MCP tool catalog over streamable HTTP", () => {
     const tools = (parsed.result as {
       tools: { name: string; inputSchema?: unknown; outputSchema?: unknown }[];
     }).tools;
-    expect(tools).toHaveLength(17);
+    expect(tools).toHaveLength(15);
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       "browser_click",
       "browser_close",
       "browser_find",
       "browser_get_result",
       "browser_inspect",
-      "browser_list_cards",
       "browser_navigate",
       "browser_open",
       "browser_press_key",
@@ -153,7 +151,6 @@ describe("MCP tool catalog over streamable HTTP", () => {
       "browser_snapshot",
       "browser_snapshot_next",
       "browser_status",
-      "browser_submit_card",
       "browser_type",
       "browser_wait",
     ]);
@@ -450,10 +447,6 @@ describe("AccountAgent ref-staleness guard", () => {
           input: RunCommandInput,
           result: RunCommandResult,
         ): Promise<void>;
-        applyPolledEventBookkeeping(
-          actor: McpActorRef,
-          event: Extract<Event, { type: "card_submission_result" }>,
-        ): Promise<void>;
       };
       const clickInput: RunCommandInput = {
         tool: "browser_click",
@@ -523,49 +516,6 @@ describe("AccountAgent ref-staleness guard", () => {
           `snapshotBinding:${actor.deviceId}`,
         ),
       ).toMatchObject({ valid: false });
-
-      const cardInput: RunCommandInput = {
-        tool: "browser_submit_card",
-        draft: {
-          type: "submit_card",
-          cardAlias: "work",
-          numberRef: "a1:s0e1",
-          expiry: { kind: "combined", ref: "a1:s0e2" },
-          cvvRef: "a1:s0e3",
-          submitRef: "a1:s0e4",
-        },
-        write: true,
-        usesRef: true,
-      };
-      const preflightResult = {
-        type: "card_submission_result",
-        commandId: "c4",
-        status: "not_started",
-        reason: "stale_ref",
-      } as const;
-      await internals.applyRefBookkeeping(actor, cardInput, {
-        kind: "terminal",
-        event: preflightResult,
-      });
-      expect(await internals.ctx.storage.get(`binding:${actor.deviceId}`)).toBeDefined();
-      expect(
-        await internals.ctx.storage.get<{ valid: boolean }>(
-          `snapshotBinding:${actor.deviceId}`,
-        ),
-      ).toMatchObject({ valid: false });
-
-      await internals.applyPolledEventBookkeeping(actor, preflightResult);
-      expect(await internals.ctx.storage.get(`binding:${actor.deviceId}`)).toBeDefined();
-
-      // A card result collected after the synchronous poll budget closes the
-      // binding just like a result returned by the original tool call.
-      await internals.applyPolledEventBookkeeping(actor, {
-        type: "card_submission_result",
-        commandId: "c5",
-        status: "outcome_unknown",
-        reason: "submission_attempted",
-      });
-      expect(await internals.ctx.storage.get(`binding:${actor.deviceId}`)).toBeUndefined();
     });
   });
 
