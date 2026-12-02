@@ -1,5 +1,6 @@
 import {
   PageRequestWritePolicySchema,
+  resolvePageRequestUrl,
   type AssignmentInventory,
   type OwnedWindow,
   type PageRequestWritePolicy,
@@ -1052,7 +1053,10 @@ function sameOrigins(left: readonly string[], right: readonly string[]): boolean
 function samePageRequestWrites(left: PageRequestWritePolicy = [], right: PageRequestWritePolicy = []): boolean {
   return left.length === right.length && left.every((rule, index) => {
     const other = right[index];
-    return other !== undefined && rule.origin === other.origin && rule.method === other.method && rule.path === other.path;
+    const options = { canonicalQuery: true };
+    const url = resolvePageRequestUrl(rule.origin, rule.path, rule.query, options);
+    return other !== undefined && rule.method === other.method &&
+      url !== null && url.href === resolvePageRequestUrl(other.origin, other.path, other.query, options)?.href;
   });
 }
 
@@ -1061,7 +1065,10 @@ function cloneAssignment(assignment: ManagedAssignment): ManagedAssignment {
     ...assignment,
     allowedOrigins: [...assignment.allowedOrigins],
     ...(assignment.pageRequestWrites === undefined ? {} : {
-      pageRequestWrites: assignment.pageRequestWrites.map((rule) => ({ ...rule })),
+      pageRequestWrites: assignment.pageRequestWrites.map((rule) => ({
+        ...rule,
+        ...(rule.query === undefined ? {} : { query: { ...rule.query } }),
+      })),
     }),
   };
 }

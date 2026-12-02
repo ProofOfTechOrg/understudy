@@ -290,7 +290,7 @@ describe("isWriteCommand", () => {
       { type: "resolve_ref", commandId: "c", ref: "r" },
       { type: "get_tabs", commandId: "c" },
       { type: "switch_tab", commandId: "c", tabId: 1 },
-      { type: "page_request", commandId: "c", path: "/orders", method: "POST" },
+      { type: "page_request", commandId: "c", origin: "https://shop.example", path: "/orders", method: "POST" },
     ];
 
     // #then
@@ -319,7 +319,7 @@ describe("page_request protocol", () => {
 
   it("requires a write grant for a page_request that changes state", () => {
     // #given
-    const write = { ...command, method: "POST", body: { operation: "example" } };
+    const write = { ...command, origin: "https://shop.example", method: "POST", body: { operation: "example" } };
 
     // #then
     expect(SessionServerFrameSchema.safeParse({ type: "command", ...fence, command: write }).success).toBe(false);
@@ -334,8 +334,12 @@ describe("page_request protocol", () => {
   it.each([
     ["a body with the default method", { body: { operation: "example" } }],
     ["a caller-supplied header", { method: "GET", headers: { authorization: "synthetic" } }],
-    ["a code field", { method: "POST", code: "synthetic" }],
-    ["an oversized JSON body", { method: "POST", body: "é".repeat(PAGE_REQUEST_BODY_MAX_BYTES / 2) }],
+    ["a code field", { method: "POST", origin: "https://shop.example", code: "synthetic" }],
+    ["an oversized JSON body", { method: "POST", origin: "https://shop.example", body: "é".repeat(PAGE_REQUEST_BODY_MAX_BYTES / 2) }],
+    ["a write with no origin", { method: "POST" }],
+    ["a write with an origin that includes a path", { method: "POST", origin: "https://shop.example/checkout" }],
+    ["a query method override", { method: "POST", origin: "https://shop.example", query: { _method: "DELETE" } }],
+    ["a body method override", { method: "POST", origin: "https://shop.example", body: { _method: "DELETE" } }],
   ] as const)("rejects %s", (_label, fields) => {
     expect(CommandSchema.safeParse({ ...command, ...fields }).success).toBe(false);
   });
@@ -352,7 +356,7 @@ describe("page_request protocol", () => {
       sessionTicket: "synthetic",
       allowedOrigins: ["https://shop.example"],
     };
-    const rule = { origin: "https://shop.example", path: "/orders", method: "POST" };
+    const rule = { origin: "https://shop.example", path: "/orders", method: "POST", query: { scope: "local" } };
 
     // #then
     expect(DeviceControlServerFrameSchema.safeParse({ ...provision, pageRequestWrites: [rule] }).success).toBe(true);

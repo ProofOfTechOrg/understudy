@@ -21,6 +21,7 @@ import {
   callBrowserWrite,
   callConnector,
   createBrowserConnectors,
+  pollUnderstudyCommand,
   UnderstudyCommandNotStartedError,
   UnderstudyCommandOutcomeUnknownError,
   UnderstudyCommandPendingError,
@@ -113,7 +114,9 @@ describe("act", () => {
     }));
     vi.stubGlobal("fetch", fetchSpy);
     const { act } = createBrowserConnectors(ENV, stores());
-    const input: ActInput = { sessionId: "s-1", action: { type: "page_request", path: "/orders", method: "POST" } };
+    const input: ActInput = { sessionId: "s-1", action: {
+      type: "page_request", path: "/orders", method: "POST", origin: "https://shop.example",
+    } };
 
     // #when
     await expect(callBrowserWrite(act, input, undefined, "write")).rejects.toThrowError(ConnectorPolicyError);
@@ -155,6 +158,50 @@ describe("act", () => {
     expect(commandId).toMatch(/^ik_[0-9a-f]{64}$/);
   });
 
+  it("requires the act approval grant for a credentialed page request GET", async () => {
+    // #given
+    const fetchSpy = vi.fn().mockResolvedValue(eventResponse({
+      type: "page_request_result", commandId: "reply", status: 200, body: { records: [1] },
+    }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const { act, observe } = createBrowserConnectors(ENV, stores());
+    const action = { type: "page_request", path: "/orders", method: "GET" } as const;
+    const input: ActInput = { sessionId: "s-1", action };
+
+    // #when
+    await expect(callConnector(observe, {
+      sessionId: "s-1", read: action as unknown as ObserveInput["read"],
+    }, undefined)).rejects.toThrow(/input validation failed/);
+    await expect(callBrowserWrite(act, input, undefined, "get")).rejects.toThrowError(ConnectorPolicyError);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const output = await callBrowserWrite<ActInput, ActOutput>(act, input, grantFor(BROWSER_ACT_CONNECTOR), "get");
+
+    // #then
+    const commandId = output.pageResponse?.commandId;
+    expect(commandId).toMatch(/^ik_[0-9a-f]{64}$/);
+    expect(output).toEqual({ ok: true, pageResponse: { status: 200, bodyUnavailable: true, commandId } });
+    expect(sentRequest(fetchSpy).body).toMatchObject({ command: { ...action, commandId } });
+  });
+
+  it("retrieves approved GET JSON through the command receipt", async () => {
+    // #given
+    const commandId = "ik_get";
+    const event = { type: "page_request_result", commandId, status: 200, body: { records: [1] } };
+    const fetchSpy = vi.fn().mockResolvedValue(eventResponse({
+      commandId, event, safeToRetry: false, status: "completed",
+    }));
+
+    // #when
+    const result = await pollUnderstudyCommand({ fetch: fetchSpy }, ENV, "s-1", commandId);
+
+    // #then
+    expect(result.event).toEqual(event);
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(
+      "https://understudy.example.com/v1/sessions/s-1/commands/ik_get",
+      expect.objectContaining({ method: "GET" }),
+    );
+  });
+
   it("dry-run needs no grant, sends dryRun:true, and marks the output simulated", async () => {
     const fetchSpy = vi.fn().mockResolvedValue(
       eventResponse({ type: "action_result", commandId: "c1", ok: true, simulated: true }),
@@ -181,17 +228,6 @@ describe("observe (read - no grant, no idempotency)", () => {
     const { observe } = createBrowserConnectors(ENV, stores());
     return callConnector(observe, { sessionId: "s-1", read }, undefined);
   }
-
-  it("returns page request JSON on the read path", async () => {
-    // #when
-    const output = await observeRead(
-      { type: "page_request", path: "/orders" },
-      { type: "page_request_result", commandId: "reply", status: 200, body: { records: [1] } },
-    );
-
-    // #then
-    expect(output).toEqual({ pageResponse: { status: 200, body: { records: [1] } } });
-  });
 
   it("snapshot returns the a11y tree", async () => {
     const tree = [{ ref: "opaque-tree-ref", role: "button", name: "Go" }];

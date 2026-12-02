@@ -433,7 +433,12 @@ export class SessionRuntime {
         this.writesBlocked = true;
         return;
       }
-      await this.journal.markCompleted(frame.attemptId, event);
+      if (event.type === "action_result" && event.reason === "outcome_unknown") {
+        await this.journal.markUnknown(frame.attemptId);
+        this.writesBlocked = true;
+      } else {
+        await this.journal.markCompleted(frame.attemptId, event);
+      }
       if (!this.canAccept()) return;
       this.send({
         type: "command_result",

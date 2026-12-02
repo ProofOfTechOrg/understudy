@@ -4,7 +4,7 @@
  * agent, approvals, RBAC, and audit live in the CONSUMER importing this).
  *
  * Two connectors, one governance class each:
- *   observe          - read (snapshot / get_tabs / wait / GET page_request). No approval.
+ *   observe          - read (snapshot / get_tabs / wait). No approval.
  *   act              - write. Fails closed unless the request carries a
  *                      flowsafe-minted grant in
  *                      requestContext['breakwater.approvedConnectors'].
@@ -37,9 +37,7 @@ import {
   type Event,
   parseCommand,
   parseEvent,
-  PageRequestBodySchema,
-  PageRequestReadInputSchema,
-  PageRequestWriteInputSchema,
+  PageRequestInputSchema,
   PendingCommandResponseSchema,
   type PendingCommandResponse,
   type CommandStatusResponse,
@@ -124,7 +122,6 @@ export const observeInput = z.object({
       tabId: ConnectorTabIdSchema.optional(),
     }).strict(),
     z.object({ type: z.literal("get_tabs") }).strict(),
-    PageRequestReadInputSchema,
     z.object({
       type: z.literal("wait"),
       for: z.enum(["load", "idle", "ms"]),
@@ -163,10 +160,6 @@ export const observeOutput = z.object({
   ok: z.boolean().optional(),
   reason: ActionFailureReasonSchema.optional(),
   error: z.string().optional(),
-  pageResponse: z.union([
-    z.object({ status: z.number(), body: PageRequestBodySchema }).strict(),
-    z.object({ status: z.number(), bodyUnavailable: z.literal(true) }).strict(),
-  ]).optional(),
 }).strict();
 export type ObserveOutput = z.infer<typeof observeOutput>;
 
@@ -196,7 +189,7 @@ export const actInput = z.object({
       dy: z.number().finite(),
     }).strict(),
     z.object({ type: z.literal("switch_tab"), tabId: ConnectorTabIdSchema }).strict(),
-    PageRequestWriteInputSchema,
+    PageRequestInputSchema,
   ]),
 }).strict();
 export type ActInput = z.infer<typeof actInput>;
@@ -207,7 +200,11 @@ export const actOutput = z.object({
   error: z.string().optional(),
   reason: ActionFailureReasonSchema.optional(),
   simulated: z.boolean().optional(),
-  pageResponse: z.object({ status: z.number(), bodyUnavailable: z.literal(true) }).strict().optional(),
+  pageResponse: z.object({
+    status: z.number(),
+    bodyUnavailable: z.literal(true),
+    commandId: ConnectorIdSchema.optional(),
+  }).strict().optional(),
 }).strict();
 export type ActOutput = z.infer<typeof actOutput>;
 
@@ -434,7 +431,7 @@ export function createBrowserConnectors(
   const observe = createConnector({
     id: BROWSER_OBSERVE_CONNECTOR,
     description:
-      "Observe the browser session: snapshot the page, list open tabs, read recent dialogs, wait, or request same-origin JSON with GET. Read-only.",
+      "Observe the browser session: snapshot the page, list open tabs, read recent dialogs, or wait. Read-only.",
     inputSchema: observeInput,
     outputSchema: observeOutput,
     permissions: { sideEffect: "read", egress },
@@ -468,15 +465,6 @@ export function createBrowserConnectors(
         case "wait":
           if (ev.type === "action_result") return { ok: ev.ok, error: ev.error };
           break;
-        case "page_request":
-          if (ev.type === "page_request_result") {
-            const { status, body } = ev;
-            return { pageResponse: body === undefined ? { status, bodyUnavailable: true } : { status, body } };
-          }
-          if (ev.type === "action_result") {
-            return { ok: ev.ok, error: ev.error, ...(ev.reason === undefined ? {} : { reason: ev.reason }) };
-          }
-          break;
       }
       throw new Error(`observe: unexpected event '${ev.type}' for read '${read.type}'`);
     },
@@ -488,7 +476,7 @@ export function createBrowserConnectors(
     id: BROWSER_ACT_CONNECTOR,
     description:
       "Perform a state-changing browser action or an approved same-origin page request. Requires approval. " +
-      "Keep passwords, API keys, card data, and other credentials out of command inputs.",
+      "NEVER put passwords, API keys, card numbers, card security codes, or other credentials in any command input.",
     inputSchema: actInput,
     outputSchema: actOutput,
     permissions: {
@@ -509,7 +497,11 @@ export function createBrowserConnectors(
         // The idempotency store persists connector output.
         return {
           ok: ev.status >= 200 && ev.status < 300,
-          pageResponse: { status: ev.status, bodyUnavailable: true },
+          pageResponse: {
+            status: ev.status,
+            bodyUnavailable: true,
+            ...(command.method === undefined || command.method === "GET" ? { commandId: command.commandId } : {}),
+          },
         };
       }
       throw new Error(`act: unexpected event '${ev.type}'`);

@@ -143,6 +143,9 @@ function semanticBrowser(challenge?: "code" | "captcha"): ReturnType<typeof vi.f
       if (method === "DOM.getBoxModel") {
         return { model: { content: [10, 10, 110, 10, 110, 40, 10, 40] } };
       }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+      if (method === "DOM.resolveNode") return { object: { objectId: "visible-challenge" } };
+      if (method === "Runtime.callFunctionOn") return { result: { value: true } };
       return {};
     },
   );

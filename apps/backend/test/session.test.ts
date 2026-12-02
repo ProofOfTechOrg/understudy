@@ -928,6 +928,96 @@ describe("hello resync", () => {
 });
 
 describe("protocol-v3 command result correlation", () => {
+  it("simulates a credentialed page request GET without sending it to the browser", async () => {
+    // #given
+    const sessionId = crypto.randomUUID();
+    const stub = await getSessionStub(sessionId);
+    await runInDurableObject(stub, async (instance: SessionAgent) => {
+      const lease = unattendedLease(sessionId);
+      const peer = fakeConnection({ authorized: true });
+      await instance.initializeUnattended("tenantA", lease);
+      setAuthoritative(instance, peer.connection);
+      instance.setState({
+        ...instance.state, protocolVersion: 3, capabilities: ["page-request-v1"], currentUrl: lease.allowedOrigins[0]!,
+      });
+      Object.assign(instance, {
+        getConnections: () => [peer.connection],
+        tenantCoordinator: () => ({
+          authorizeCommand: async () => ({ ok: true, idleExpiresAt: lease.idleExpiresAt }),
+        }),
+      });
+
+      // #when
+      const result = await instance.dispatchV2(
+        { type: "page_request", commandId: "preview", path: "/orders", method: "GET" },
+        true, "actor", "https://example.test/status",
+      );
+
+      // #then
+      expect(result).toEqual({ kind: "terminal", event: {
+        type: "action_result", commandId: "preview", ok: true, simulated: true,
+      } });
+      expect(peer.send).not.toHaveBeenCalled();
+    });
+  });
+
+  it("rejects a page request write whose approved origin differs from the current allowed origin", async () => {
+    // #given
+    const sessionId = crypto.randomUUID();
+    const stub = await getSessionStub(sessionId);
+    await runInDurableObject(stub, async (instance: SessionAgent) => {
+      const lease = unattendedLease(sessionId);
+      const currentOrigin = lease.allowedOrigins[0]!;
+      const origin = "https://previous.example";
+      await instance.initializeUnattended("tenantA", {
+        ...lease, allowedOrigins: [currentOrigin, origin],
+      });
+      setAuthoritative(instance);
+      instance.setState({
+        ...instance.state, protocolVersion: 3, capabilities: ["page-request-v1", "safe-write-v3"], currentUrl: currentOrigin,
+      });
+      Object.assign(instance, { getConnections: () => [FAKE_CONNECTION] });
+
+      // #when
+      const result = await instance.dispatchV2(
+        { type: "page_request", commandId: "moved", path: "/orders", origin, method: "POST" },
+        false, "actor", "https://example.test/status",
+      );
+
+      // #then
+      expect(result).toEqual({ kind: "terminal", event: {
+        type: "action_result", commandId: "moved", ok: false, reason: "navigation_blocked",
+      } });
+    });
+  });
+
+  it("terminalizes an ambiguous page request write as unsafe to retry", async () => {
+    // #given
+    const sessionId = crypto.randomUUID();
+    const stub = await getSessionStub(sessionId);
+    await runInDurableObject(stub, async (instance: SessionAgent) => {
+      const lease = unattendedLease(sessionId);
+      const { leaseId, leaseEpoch, browserEpoch } = lease;
+      await instance.initializeUnattended("tenantA", lease);
+      setAuthoritative(instance);
+      const attempt = seedAttempt(instance, { state: "granted", commandType: "page_request", dryRun: false, isWrite: true });
+
+      // #when
+      await instance.onMessage(FAKE_CONNECTION, JSON.stringify({
+        type: "command_result",
+        attemptId: attempt.attemptId,
+        commandId: attempt.commandId,
+        leaseId, leaseEpoch, browserEpoch,
+        event: { type: "action_result", commandId: attempt.commandId, ok: false, reason: "outcome_unknown" },
+      }));
+
+      // #then
+      await expect(instance.getCommandStatus(attempt.commandId)).resolves.toEqual({
+        commandId: attempt.commandId, status: "unknown", safeToRetry: false,
+      });
+    });
+  });
+
   it("requires the page-request capability before dispatching a request", async () => {
     // #given
     const sessionId = crypto.randomUUID();

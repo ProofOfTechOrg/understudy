@@ -497,22 +497,29 @@ export class SessionAgent extends Agent<Env, SessionState> {
           isCommandResultEvent(row.command_type, frame.event.type) &&
           this.frameMatchesCurrentLease(frame)
         ) {
-          const event =
-            row.dry_run === 1 && row.is_write === 1 && frame.event.type === "action_result"
-              ? { ...frame.event, simulated: true }
-              : frame.event;
-          const recorded = event.type === "page_request_result" ? pageRequestReceipt(event) : event;
-          this.sql`
-            UPDATE command_journal
-            SET state = 'completed', result_json = ${JSON.stringify(recorded)},
-                updated_at = ${now}
-            WHERE attempt_id = ${frame.attemptId} AND state = 'granted'
-              AND execution_deadline_at > ${now}
-          `;
-          if (event.type === "page_request_result" && event.body !== undefined) {
-            this.rememberPageRequestBody(row.attempt_id, event);
+          if (
+            row.command_type === "page_request" && row.is_write === 1 && row.dry_run === 0 &&
+            frame.event.type === "action_result" && frame.event.reason === "outcome_unknown"
+          ) {
+            this.terminalizeAttempt(row, "unknown");
+          } else {
+            const event =
+              row.dry_run === 1 && row.is_write === 1 && frame.event.type === "action_result"
+                ? { ...frame.event, simulated: true }
+                : frame.event;
+            const recorded = event.type === "page_request_result" ? pageRequestReceipt(event) : event;
+            this.sql`
+              UPDATE command_journal
+              SET state = 'completed', result_json = ${JSON.stringify(recorded)},
+                  updated_at = ${now}
+              WHERE attempt_id = ${frame.attemptId} AND state = 'granted'
+                AND execution_deadline_at > ${now}
+            `;
+            if (event.type === "page_request_result" && event.body !== undefined) {
+              this.rememberPageRequestBody(row.attempt_id, event);
+            }
+            this.notifyAttempt(frame.attemptId);
           }
-          this.notifyAttempt(frame.attemptId);
         } else if (
           row?.state === "granted" &&
           row.execution_deadline_at !== null &&
@@ -696,6 +703,7 @@ export class SessionAgent extends Agent<Env, SessionState> {
       const pageUrl = this.state.currentUrl ?? this.state.tabs[0]?.url;
       const origin = pageUrl === undefined ? null : URL.parse(pageUrl)?.origin;
       if (!origin || !lease.allowedOrigins.includes(origin) ||
+        (isWriteCommand(command) && command.origin !== origin) ||
         resolvePageRequestUrl(origin, command.path, command.query) === null) {
         return { kind: "terminal", event: {
           type: "action_result",
@@ -852,7 +860,7 @@ export class SessionAgent extends Agent<Env, SessionState> {
       }
     }
 
-    if (dryRun && isWriteCommand(command)) {
+    if (dryRun && (isWriteCommand(command) || command.type === "page_request")) {
       const ref = this.commandRef(command);
       if (ref === undefined) {
         const event = this.simulatedResult(command.commandId, { ok: true });

@@ -282,7 +282,9 @@ describe("SessionRuntime write journal", () => {
     // #given
     const { values } = stubWriteStorage();
     const runtime = new SessionRuntime(ASSIGNMENT, host());
-    const command = { type: "page_request", commandId: attempt.commandId, path: "/orders", method: "POST" } as const;
+    const command = {
+      type: "page_request", commandId: attempt.commandId, path: "/orders", method: "POST", origin: "https://shop.example",
+    } as const;
     const response = { type: "page_request_result", commandId: command.commandId, status: 201, body: { count: 1 } } as const;
     const pageRequest = vi.fn(async () => response);
     const peerSend = vi.fn((_frame: unknown) => true);
@@ -305,6 +307,40 @@ describe("SessionRuntime write journal", () => {
       state: "completed_unacked",
       event: { type: "page_request_result", commandId: command.commandId, status: 201, bodyUnavailable: true },
     }]);
+  });
+
+  it("journals an ambiguous page request write as unknown and blocks another grant", async () => {
+    // #given
+    const { values } = stubWriteStorage();
+    const runtime = new SessionRuntime(ASSIGNMENT, host());
+    const prepared = { ...attempt, commandType: "page_request" } as const;
+    const command = {
+      type: "page_request", commandId: attempt.commandId, path: "/orders", method: "POST", origin: "https://shop.example",
+    } as const;
+    const response = {
+      type: "action_result", commandId: command.commandId, ok: false, reason: "outcome_unknown",
+    } as const;
+    const pageRequest = vi.fn(async () => response);
+    const peerSend = vi.fn((_frame: unknown) => true);
+    Object.assign(runtime, { cdp: { pageRequest }, peer: { send: peerSend } });
+    const grant = { ...writeGrant(), command };
+    await runtime.journal.prepare(prepared);
+
+    // #when
+    await runtime["onServerFrame"](grant);
+    const next = { ...prepared, attemptId: "attempt-2", commandId: "command-2" };
+    await runtime.journal.prepare(next);
+    await runtime["onServerFrame"]({
+      ...grant, attemptId: next.attemptId, command: { ...command, commandId: next.commandId },
+    });
+
+    // #then
+    expect(values[journalKey]).toMatchObject([
+      { ...prepared, state: "unknown" },
+      { ...next, state: "prepared" },
+    ]);
+    expect(peerSend.mock.calls).toEqual([[{ ...result, event: response }]]);
+    expect(pageRequest).toHaveBeenCalledOnce();
   });
 
   it("marks a click with no durable result unknown after eviction without retrying or replaying it", async () => {

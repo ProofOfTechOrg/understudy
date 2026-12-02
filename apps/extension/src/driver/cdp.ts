@@ -4,6 +4,8 @@ import {
   MAX_SEMANTIC_NODES,
   PAGE_REQUEST_BODY_MAX_BYTES,
   PageRequestBodySchema,
+  hasPageRequestMethodOverride,
+  isWriteCommand,
   resolvePageRequestUrl,
   utf8ByteLength,
   type ActionFailureReason,
@@ -22,9 +24,10 @@ import { parseKeys } from "./keymap";
 import { PAGE_REQUEST_FUNCTION } from "./page-request";
 import {
   FOCUSED_ELEMENT_EXPRESSION,
+  ONSCREEN_ELEMENT_PROBE,
+  PAGE_SECURITY_EXPRESSION,
   PAYMENT_PROBE_RULES,
   PAYMENT_TARGET_PROBE,
-  isCaptchaFrame,
   isCardField,
   isOrderPlacementControl,
   isPaymentProviderFrame,
@@ -74,6 +77,7 @@ const CURSOR_TTL_MS = 10 * 60 * 1_000;
 const MAX_ACTIVE_CURSORS = 16;
 const PAGE_REQUEST_TIMEOUT_MS = 12_000;
 const AUTOMATION_WORLD = "understudy";
+const NAVIGATION_KEYS = new Set(["Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"]);
 
 interface ElementCursor {
   token: string;
@@ -942,7 +946,9 @@ export class CdpSession {
       { backendNodeId },
       debuggerSessionId,
     );
-    const { x, y } = quadCenter(model.content);
+    const center = quadCenter(model.content);
+    const x = Math.round(center.x);
+    const y = Math.round(center.y);
     await this.sendInSession(
       "Input.dispatchMouseEvent",
       { type: "mouseMoved", x, y },
@@ -1030,13 +1036,17 @@ export class CdpSession {
     mode: PaymentProbeMode,
     debuggerSessionId?: string,
     requireFocused = false,
+    expectedObjectId?: string,
   ): Promise<ActionFailureReason | undefined> {
     const response = await this.sendInSession<Protocol.Runtime.CallFunctionOnResponse>(
       "Runtime.callFunctionOn",
       {
         objectId,
         functionDeclaration: PAYMENT_TARGET_PROBE,
-        arguments: [{ value: PAYMENT_PROBE_RULES }, { value: mode }, { value: requireFocused }],
+        arguments: [
+          { value: PAYMENT_PROBE_RULES }, { value: mode }, { value: requireFocused },
+          ...(expectedObjectId === undefined ? [] : [{ objectId: expectedObjectId }]),
+        ],
         returnByValue: true,
       },
       debuggerSessionId,
@@ -1054,37 +1064,75 @@ export class CdpSession {
     void this.sendInSession("Runtime.releaseObject", { objectId }, debuggerSessionId).catch(() => {});
   }
 
+  private async resolveAutomationNode(
+    backendNodeId: number,
+    contextId: number,
+    debuggerSessionId?: string,
+  ): Promise<string | undefined> {
+    const { object } = await this.sendInSession<Protocol.DOM.ResolveNodeResponse>(
+      "DOM.resolveNode",
+      { backendNodeId, executionContextId: contextId },
+      debuggerSessionId,
+    );
+    return object?.objectId;
+  }
+
+  private async clickPointFailure(
+    record: RefRecord,
+    point: { x: number; y: number },
+  ): Promise<ActionFailureReason | undefined> {
+    try {
+      const hit = await this.sendInSession<Protocol.DOM.GetNodeForLocationResponse>(
+        "DOM.getNodeForLocation",
+        point,
+        record.debuggerSessionId,
+      );
+      if (!hit.frameId || !hit.backendNodeId) return "target_changed";
+      const sameFrame = hit.frameId === record.frameId;
+      const sessionId = sameFrame ? record.debuggerSessionId : this.frameSessions.get(hit.frameId)?.sessionId;
+      const contextId = await this.automationWorld(hit.frameId, sessionId);
+      const objectId = await this.resolveAutomationNode(hit.backendNodeId, contextId, sessionId);
+      if (objectId === undefined) return "target_changed";
+      let expectedObjectId: string | undefined;
+      try {
+        if (sameFrame && hit.backendNodeId !== record.backendNodeId) {
+          expectedObjectId = await this.resolveAutomationNode(record.backendNodeId, contextId, sessionId);
+          if (expectedObjectId === undefined) return "target_changed";
+        }
+        const failure = await this.probeInputTarget(objectId, "activate", sessionId, false, expectedObjectId);
+        if (failure === "payment_refused") return failure;
+        if (!sameFrame || record.generation !== this.generation) return "target_changed";
+        return failure;
+      } finally {
+        this.releaseObject(objectId, sessionId);
+        if (expectedObjectId !== undefined) this.releaseObject(expectedObjectId, sessionId);
+      }
+    } catch {
+      return "target_changed";
+    }
+  }
+
   private async inputRefFailure(
     record: RefRecord,
     action: "click" | "key" | "type",
-    mode: PaymentProbeMode | undefined,
+    mode: PaymentProbeMode,
     requireFocused = false,
   ): Promise<ActionFailureReason | undefined> {
     const validation = await this.validateRef(record, action, false, requireFocused);
     if (!validation.ok) return validation.reason;
     const element = validation.descriptor;
     const frame = this.frameSessions.get(record.frameId);
-    if (
-      mode !== undefined && (
-        isCardField(element) ||
-        (mode !== "type" && isOrderPlacementControl(element)) ||
-        (frame?.targetType === "iframe" && frame.url !== undefined && isPaymentProviderFrame(frame.url))
-      )
-    ) {
+    if (isCardField(element) ||
+      (mode !== "type" && isOrderPlacementControl(element, record.actions.has("click"))) ||
+      (frame?.targetType === "iframe" && frame.url !== undefined && isPaymentProviderFrame(frame.url))) {
       return "payment_refused";
     }
-    if (isSecurityCheck(element)) return "security_check";
-    if (mode === undefined) return undefined;
     const contextId = await this.automationWorld(record.frameId, record.debuggerSessionId);
-    const { object } = await this.sendInSession<Protocol.DOM.ResolveNodeResponse>(
-      "DOM.resolveNode",
-      { backendNodeId: record.backendNodeId, executionContextId: contextId },
-      record.debuggerSessionId,
-    );
-    if (object?.objectId === undefined) return "target_changed";
+    const objectId = await this.resolveAutomationNode(record.backendNodeId, contextId, record.debuggerSessionId);
+    if (objectId === undefined) return "target_changed";
     try {
       const failure = await this.probeInputTarget(
-        object.objectId,
+        objectId,
         mode,
         record.debuggerSessionId,
         requireFocused,
@@ -1092,7 +1140,7 @@ export class CdpSession {
       if (record.generation !== this.generation) return "target_changed";
       return failure;
     } finally {
-      this.releaseObject(object.objectId, record.debuggerSessionId);
+      this.releaseObject(objectId, record.debuggerSessionId);
     }
   }
 
@@ -1103,6 +1151,7 @@ export class CdpSession {
     let sessionId: string | undefined;
     const generation = this.generation;
     const visited = new Set<string>();
+    if (frameId === "" && mode === "type") return {};
     while (frameId !== "" && !visited.has(frameId)) {
       visited.add(frameId);
       const contextId = await this.automationWorld(frameId, sessionId);
@@ -1111,8 +1160,17 @@ export class CdpSession {
         { contextId, expression: FOCUSED_ELEMENT_EXPRESSION },
         sessionId,
       );
+      if (result.exceptionDetails !== undefined || result.result === undefined) {
+        return { failure: "target_changed" };
+      }
       const objectId = result.result?.objectId;
-      if (objectId === undefined) break;
+      if (objectId === undefined) {
+        if (generation === this.generation && frameId === this.mainFrameId) {
+          if (await this.documentSecurityState(contextId) === "security") return { failure: "security_check" };
+          if (generation === this.generation && mode === "type") return {};
+        }
+        break;
+      }
       let frameOwner: string | undefined;
       try {
         const { node } = await this.sendInSession<Protocol.DOM.DescribeNodeResponse>(
@@ -1136,8 +1194,7 @@ export class CdpSession {
           const ax = partial.nodes.find((entry) => entry.backendDOMNodeId === node.backendNodeId);
           if (ax !== undefined) {
             const decoded = decodeAxNode(ax);
-            if (isSecurityCheck(decoded)) return { failure: "security_check" };
-            if (isOrderPlacementControl(decoded) || isCardField(decoded)) {
+            if (isCardField(decoded) || (mode !== "type" && isOrderPlacementControl(decoded))) {
               return { failure: "payment_refused" };
             }
           }
@@ -1149,11 +1206,14 @@ export class CdpSession {
       if (frameOwner === undefined) break;
       await this.refreshFrameTopology();
       const frame = this.frameSessions.get(frameOwner);
+      if (frame?.url !== undefined && isPaymentProviderFrame(frame.url)) {
+        return { failure: "payment_refused" };
+      }
       if (frame?.ready !== true) break;
       frameId = frameOwner;
       sessionId = frame.sessionId;
     }
-    return { failure: "payment_refused" };
+    return { failure: "target_changed" };
   }
 
   snapshotA11y(commandId: string): Promise<Event> {
@@ -1169,7 +1229,11 @@ export class CdpSession {
             ),
           true,
         );
-        if (captured.nodes.some((node) => !node.ignored && isSecurityCheck(decodeAxNode(node)))) {
+        const securityCheck = await this.hasSecurityCheck(deadlineAt);
+        if (this.generation !== generation) {
+          return this.actionFailure(commandId, "page_changed", true, true);
+        }
+        if (securityCheck) {
           return this.actionFailure(commandId, "security_check", true, false);
         }
         const { tree, refMap } = buildA11ySnapshot(captured.nodes, {
@@ -1263,13 +1327,87 @@ export class CdpSession {
     };
   }
 
-  private hasSecurityCheck(cache: SemanticCache): boolean {
-    const cardContext = cache.nodes.some(({ descriptor }) => isCardField(descriptor));
-    return cache.nodes.some(({ descriptor }) =>
-      descriptor.visibility !== "hidden" && isSecurityCheck(descriptor, cardContext),
-    ) || [...this.frameSessions.values()].some((frame) =>
-      frame.targetType === "iframe" && frame.url !== undefined && isCaptchaFrame(frame.url),
+  private async documentSecurityState(
+    contextId: number,
+    sessionId?: string,
+  ): Promise<"security" | "passive" | "clear"> {
+    const result = await this.sendInSession<Protocol.Runtime.EvaluateResponse>(
+      "Runtime.evaluate",
+      { contextId, expression: PAGE_SECURITY_EXPRESSION, returnByValue: true },
+      sessionId,
     );
+    const value = result.result?.value;
+    return value === "security" || value === "passive" ? value : "clear";
+  }
+
+  private async elementIsOnscreen(
+    backendNodeId: number,
+    contextId: number,
+    sessionId?: string,
+  ): Promise<boolean> {
+    const objectId = await this.resolveAutomationNode(backendNodeId, contextId, sessionId);
+    if (objectId === undefined) return false;
+    try {
+      const result = await this.sendInSession<Protocol.Runtime.CallFunctionOnResponse>(
+        "Runtime.callFunctionOn",
+        { objectId, functionDeclaration: ONSCREEN_ELEMENT_PROBE, returnByValue: true },
+        sessionId,
+      );
+      return result.result?.value === true;
+    } finally {
+      this.releaseObject(objectId, sessionId);
+    }
+  }
+
+  private async frameIsOnscreen(frameId: string): Promise<boolean> {
+    const visited = new Set<string>();
+    while (frameId !== this.mainFrameId && !visited.has(frameId)) {
+      visited.add(frameId);
+      const parentSessionId = this.frameSessions.get(frameId)?.parentSessionId;
+      const parentId = this.frameParents.get(frameId) ??
+        (parentSessionId === undefined ? this.mainFrameId :
+          [...this.frameSessions.values()].find((entry) => entry.sessionId === parentSessionId)?.frameId);
+      if (!parentId) return false;
+      const sessionId = this.frameSessions.get(parentId)?.sessionId;
+      const [owner, contextId] = await Promise.all([
+        this.sendInSession<Protocol.DOM.GetFrameOwnerResponse>("DOM.getFrameOwner", { frameId }, sessionId),
+        this.automationWorld(parentId, sessionId),
+      ]);
+      if (!await this.elementIsOnscreen(owner.backendNodeId, contextId, sessionId)) return false;
+      frameId = parentId;
+    }
+    return frameId === this.mainFrameId;
+  }
+
+  private hasSecurityCheck(deadlineAt: number, cache?: SemanticCache): Promise<boolean> {
+    return this.withSnapshotDeadline(deadlineAt, async () => {
+      const nodes = cache?.nodes ?? [];
+      const cardContext = nodes.some(({ descriptor }) => isCardField(descriptor));
+      const candidates = nodes.filter(({ descriptor, backendNodeId }) =>
+        backendNodeId !== undefined && descriptor.visibility !== "hidden" &&
+        descriptor.visibility !== "offscreen" && isSecurityCheck(descriptor, cardContext),
+      );
+      const check = (frameId: string, sessionId?: string): Promise<boolean | undefined> =>
+        this.optional((async () => {
+          const contextId = await this.automationWorld(frameId, sessionId);
+          const signal = await this.documentSecurityState(contextId, sessionId);
+          if (signal === "passive") return false;
+          if (signal === "security") return this.frameIsOnscreen(frameId);
+          for (const node of candidates) {
+            if (node.frameId === frameId && node.backendNodeId !== undefined &&
+              await this.elementIsOnscreen(node.backendNodeId, contextId, sessionId)) {
+              return this.frameIsOnscreen(frameId);
+            }
+          }
+          return false;
+        })());
+      if (await check(this.mainFrameId)) return true;
+      const frames = [...this.frameSessions.values()].filter((frame) =>
+        frame.frameId !== this.mainFrameId && frame.ready,
+      );
+      const nestedChecks = await Promise.all(frames.map((frame) => check(frame.frameId, frame.sessionId)));
+      return nestedChecks.some((signal) => signal === true);
+    });
   }
 
   private topologyKey(frames: readonly FrameTopologyEntry[]): string {
@@ -1431,7 +1569,9 @@ export class CdpSession {
             view,
             deadlineAt,
           );
-          if (this.hasSecurityCheck(cache)) {
+          const securityCheck = await this.hasSecurityCheck(deadlineAt, cache);
+          if (cache.snapshot.generation !== this.generation) throw new SemanticCaptureError("page_changed");
+          if (securityCheck) {
             return this.semanticFailure(commandId, "snapshot", "security_check");
           }
           if (
@@ -1505,10 +1645,13 @@ export class CdpSession {
       commandId,
       async () => {
         try {
+          const existing = this.semanticCache;
           const cache =
-            this.semanticCache ??
+            existing ??
             (await this.captureFreshSemantic("document", "all", deadlineAt)).cache;
-          if (this.hasSecurityCheck(cache)) {
+          const securityCheck = await this.hasSecurityCheck(deadlineAt, existing === null ? cache : undefined);
+          if (cache.snapshot.generation !== this.generation) throw new SemanticCaptureError("page_changed");
+          if (securityCheck) {
             return this.semanticFailure(commandId, "find", "security_check");
           }
           return this.elementsPage(
@@ -1836,9 +1979,9 @@ export class CdpSession {
         record.debuggerSessionId,
       );
       const afterPointerMove = await this.inputRefFailure(record, "click", "activate");
-      if (afterPointerMove !== undefined) {
-        const reason = afterPointerMove === "payment_refused" ? "target_changed" : afterPointerMove;
-        return this.actionFailure(commandId, reason, true, true);
+      const failureBeforePress = (await this.clickPointFailure(record, point)) ?? afterPointerMove;
+      if (failureBeforePress !== undefined) {
+        return this.actionFailure(commandId, failureBeforePress, true, true);
       }
       await this.dispatchPreparedClick(point, record.debuggerSessionId);
       return this.actionSuccess(commandId, false, true);
@@ -1881,7 +2024,10 @@ export class CdpSession {
   key(commandId: string, keys: string, ref?: string): Promise<Event> {
     return this.run(commandId, async () => {
       const parsed = parseKeys(keys);
-      const mode = parsed.key === "Enter" ? "submit" : parsed.key === " " ? "activate" : undefined;
+      if (parsed.modifiers !== 0 && !NAVIGATION_KEYS.has(parsed.key)) {
+        return this.actionFailure(commandId, "unsupported", false, false);
+      }
+      const mode = parsed.key === "Enter" ? "submit" : parsed.key === " " ? "activate" : "type";
       let debuggerSessionId: string | undefined;
       if (ref !== undefined) {
         const record = this.resolveRef(ref);
@@ -1902,7 +2048,7 @@ export class CdpSession {
         if (afterFocus !== undefined) {
           return this.actionFailure(commandId, afterFocus, true, true);
         }
-      } else if (mode !== undefined) {
+      } else {
         const focused = await this.focusedInput(mode);
         if (focused.failure !== undefined) {
           return this.actionFailure(commandId, focused.failure, true, true);
@@ -1915,20 +2061,29 @@ export class CdpSession {
   }
 
   pageRequest(command: PageRequestCommand, executionDeadlineAt = Infinity): Promise<Event> {
-    const { commandId, path, query, body, method = "GET" } = command;
+    const { commandId, path, query, method = "GET" } = command;
+    const write = isWriteCommand(command) ? command : undefined;
     const deadlineAt = Math.min(executionDeadlineAt, Date.now() + PAGE_REQUEST_TIMEOUT_MS);
     return this.run(commandId, async () => {
       const failure = (reason: ActionFailureReason): Event =>
         this.actionFailure(commandId, reason, false, false);
+      const postSendFailure = (reason: ActionFailureReason): Event =>
+        failure(write === undefined ? reason : "outcome_unknown");
       const allowedOrigins = this.allowedOrigins;
       if (allowedOrigins === null) return failure("navigation_blocked");
+      let dispatched = false;
       try {
         const page = await this.mainFrameIdentity(deadlineAt);
         const origin = new URL(page.url).origin;
-        const url = resolvePageRequestUrl(origin, path, query);
+        const options = { canonicalQuery: write !== undefined };
+        const url = resolvePageRequestUrl(origin, path, query, options);
         if (url === null || !allowedOrigins.has(origin)) return failure("navigation_blocked");
-        if (method !== "GET" && !this.pageRequestWrites.some((rule) =>
-          rule.origin === origin && rule.path === url.pathname && rule.method === method,
+        if (write !== undefined && (
+          write.origin !== origin || hasPageRequestMethodOverride(write.body) ||
+          !this.pageRequestWrites.some((rule) =>
+            rule.origin === origin && rule.method === method && rule.path === url.pathname &&
+            resolvePageRequestUrl(rule.origin, rule.path, rule.query, options)?.href === url.href,
+          )
         )) {
           return failure("navigation_blocked");
         }
@@ -1936,34 +2091,37 @@ export class CdpSession {
           this.automationWorld(page.frameId),
         );
         if (this.allowedOrigins !== allowedOrigins) return failure("navigation_blocked");
-        const response = await this.withSnapshotDeadline(deadlineAt, () =>
-          this.send<Protocol.Runtime.CallFunctionOnResponse>("Runtime.callFunctionOn", {
+        const body = write?.body === undefined ? undefined : JSON.stringify(write.body);
+        const response = await this.withSnapshotDeadline(deadlineAt, () => {
+          dispatched = true;
+          return this.send<Protocol.Runtime.CallFunctionOnResponse>("Runtime.callFunctionOn", {
             executionContextId,
             functionDeclaration: PAGE_REQUEST_FUNCTION,
             arguments: [{ value: {
               origin,
               url: url.href,
               method,
-              ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+              ...(body === undefined ? {} : { body }),
               deadlineAt,
               maxBytes: PAGE_REQUEST_BODY_MAX_BYTES,
             } }],
             awaitPromise: true,
             returnByValue: true,
-          }),
-        );
+          });
+        });
         const result = response.result?.value as {
-          reason?: "timeout" | "navigation_blocked" | "result_too_large" | "action_failed";
+          reason?: "timeout" | "navigation_blocked" | "result_too_large" | "action_failed" | "outcome_unknown";
           status?: number;
           json?: string;
         } | undefined;
         if (result?.reason !== undefined) return failure(result.reason);
-        if (result?.status === undefined || typeof result.json !== "string") return failure("action_failed");
+        if (result?.status === undefined || typeof result.json !== "string") return postSendFailure("action_failed");
         const parsed = PageRequestBodySchema.safeParse(JSON.parse(result.json));
-        if (!parsed.success) return failure("action_failed");
+        if (!parsed.success) return postSendFailure("action_failed");
         return { type: "page_request_result", commandId, status: result.status, body: parsed.data };
       } catch {
-        return failure(Date.now() >= deadlineAt ? "timeout" : "action_failed");
+        const reason = Date.now() >= deadlineAt ? "timeout" : "action_failed";
+        return dispatched ? postSendFailure(reason) : failure(reason);
       }
     }, deadlineAt);
   }

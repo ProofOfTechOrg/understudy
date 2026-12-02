@@ -252,6 +252,7 @@ export const ActionFailureReasonSchema = z.enum([
   "result_too_large",
   "payment_refused",
   "security_check",
+  "outcome_unknown",
 ]);
 export type ActionFailureReason = z.infer<typeof ActionFailureReasonSchema>;
 
@@ -316,14 +317,29 @@ export const PageRequestBodySchema: z.ZodType<PageRequestBody> = z.unknown().sup
   }
 }));
 
+const PageRequestQuerySchema = z.record(utf8String(256).min(1), utf8String(2048)).superRefine((value, ctx) => {
+  if (utf8ByteLength(JSON.stringify(value)) > 8 * 1024) {
+    ctx.addIssue({ code: "custom", message: "page request query exceeds 8192 bytes" });
+  }
+  if (hasPageRequestMethodOverride(value)) {
+    ctx.addIssue({ code: "custom", message: "page request method overrides are forbidden" });
+  }
+});
+
+export function hasPageRequestMethodOverride(value: unknown): boolean {
+  return value !== null && typeof value === "object" &&
+    Object.keys(value).some((key) => /^_method(?:\[|$)/i.test(key.trim()));
+}
+
+const PageRequestOriginSchema = AllowedOriginSchema.refine(
+  (origin) => resolvePageRequestUrl(origin, "/") !== null,
+  { message: "page request requires a canonical HTTP(S) origin" },
+);
+
 const PageRequestFields = {
   type: z.literal("page_request"),
   path: UrlStringSchema,
-  query: z.record(utf8String(256).min(1), utf8String(2048)).superRefine((value, ctx) => {
-    if (utf8ByteLength(JSON.stringify(value)) > 8 * 1024) {
-      ctx.addIssue({ code: "custom", message: "page request query exceeds 8192 bytes" });
-    }
-  }).optional(),
+  query: PageRequestQuerySchema.optional(),
 };
 
 export const PageRequestReadInputSchema = strictObject({
@@ -332,20 +348,23 @@ export const PageRequestReadInputSchema = strictObject({
 });
 export const PageRequestWriteInputSchema = strictObject({
   ...PageRequestFields,
+  origin: PageRequestOriginSchema,
   method: PageRequestWriteMethodSchema,
-  body: PageRequestBodySchema.optional(),
+  body: PageRequestBodySchema.refine(
+    (value) => !hasPageRequestMethodOverride(value),
+    { message: "page request method overrides are forbidden" },
+  ).optional(),
 });
 
-const PageRequestCommandSchema = strictObject({
-  ...PageRequestFields,
-  ...CommandBase,
-  method: z.union([z.literal("GET"), PageRequestWriteMethodSchema]).optional(),
-  body: PageRequestBodySchema.optional(),
-}).superRefine((command, ctx) => {
-  if ((command.method === undefined || command.method === "GET") && command.body !== undefined) {
-    ctx.addIssue({ code: "custom", path: ["body"], message: "GET cannot carry a body" });
-  }
-});
+export const PageRequestInputSchema = z.discriminatedUnion("method", [
+  PageRequestReadInputSchema,
+  PageRequestWriteInputSchema,
+]);
+
+const PageRequestCommandSchema = z.discriminatedUnion("method", [
+  strictObject({ ...PageRequestReadInputSchema.shape, ...CommandBase }),
+  strictObject({ ...PageRequestWriteInputSchema.shape, ...CommandBase }),
+]);
 export type PageRequestCommand = z.infer<typeof PageRequestCommandSchema>;
 
 export interface ResolvedPageRequestUrl {
@@ -356,7 +375,7 @@ export interface ResolvedPageRequestUrl {
 
 interface WhatwgUrl extends ResolvedPageRequestUrl {
   readonly protocol: string;
-  readonly searchParams: { append(name: string, value: string): void };
+  readonly searchParams: { append(name: string, value: string): void; sort(): void };
 }
 
 // The package compiles against ES2022 alone; every runtime it ships to (browsers, Workers, Node) provides WHATWG URL.
@@ -366,8 +385,10 @@ export function resolvePageRequestUrl(
   origin: string,
   path: string,
   query?: PageRequestCommand["query"],
+  options?: { canonicalQuery: boolean },
 ): ResolvedPageRequestUrl | null {
-  if (!path.startsWith("/") || path.startsWith("//") || /[\\?#\s\p{Cc}]/u.test(path)) {
+  if (!path.startsWith("/") || path.startsWith("//") || /[\\?#\s\p{Cc}]/u.test(path) ||
+    hasPageRequestMethodOverride(query)) {
     return null;
   }
   try {
@@ -376,6 +397,7 @@ export function resolvePageRequestUrl(
       return null;
     }
     for (const [key, value] of Object.entries(query ?? {})) url.searchParams.append(key, value);
+    if (options?.canonicalQuery) url.searchParams.sort();
     return utf8ByteLength(url.href) <= 8 * 1024 ? url : null;
   } catch {
     return null;
@@ -383,11 +405,12 @@ export function resolvePageRequestUrl(
 }
 
 export const PageRequestWritePolicySchema = z.array(strictObject({
-  origin: AllowedOriginSchema,
+  origin: PageRequestOriginSchema,
   method: PageRequestWriteMethodSchema,
   path: UrlStringSchema,
+  query: PageRequestQuerySchema.optional(),
 }).superRefine((rule, ctx) => {
-  const url = resolvePageRequestUrl(rule.origin, rule.path);
+  const url = resolvePageRequestUrl(rule.origin, rule.path, rule.query);
   if (url === null || url.pathname !== rule.path) {
     ctx.addIssue({ code: "custom", message: "page request write rule requires a canonical origin and path" });
   }
@@ -499,7 +522,7 @@ export const isWriteCommand = (
   command: Command,
 ): command is (
   | Extract<Command, { type: Exclude<WriteCommandType, "page_request"> }>
-  | (PageRequestCommand & { method: PageRequestWriteMethod })
+  | Extract<PageRequestCommand, { method: PageRequestWriteMethod }>
 ) => command.type === "page_request"
   ? command.method !== undefined && command.method !== "GET"
   : WRITE_COMMANDS.has(command.type);

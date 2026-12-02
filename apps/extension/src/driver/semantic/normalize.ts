@@ -15,7 +15,7 @@ const MAX_ELEMENT_STRING_BYTES = 512;
 const CONTROL_AND_BIDI =
   /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
-const CLICK_ROLES = new Set([
+export const CLICK_ROLES: ReadonlySet<string> = new Set([
   "button",
   "link",
   "checkbox",

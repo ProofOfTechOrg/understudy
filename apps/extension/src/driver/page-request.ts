@@ -5,6 +5,7 @@ export const PAGE_REQUEST_FUNCTION = String.raw`async function (request) {
   }
   const remaining = request.deadlineAt - Date.now();
   if (remaining <= 0) return { reason: "timeout" };
+  const failure = (reason) => ({ reason: request.method === "GET" ? reason : "outcome_unknown" });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), remaining);
   try {
@@ -21,17 +22,17 @@ export const PAGE_REQUEST_FUNCTION = String.raw`async function (request) {
       signal: controller.signal,
     });
     if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
-      return { reason: "navigation_blocked" };
+      return failure("navigation_blocked");
     }
     if (response.url && new URL(response.url).origin !== request.origin) {
-      return { reason: "navigation_blocked" };
+      return failure("navigation_blocked");
     }
     if (response.status === 204 || response.status === 205) {
-      return { status: response.status, json: "null" };
+      return request.method === "GET" ? { status: response.status, json: "null" } : failure("action_failed");
     }
     const contentType = response.headers.get("content-type") ?? "";
     if (!/^\s*application\/(?:json|[\w.+-]+\+json)(?:\s*;|\s*$)/i.test(contentType) || response.body === null) {
-      return { reason: "action_failed" };
+      return failure("action_failed");
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -41,12 +42,12 @@ export const PAGE_REQUEST_FUNCTION = String.raw`async function (request) {
       const chunk = await reader.read();
       if (chunk.done) break;
       size += chunk.value.byteLength;
-      if (size > request.maxBytes) return { reason: "result_too_large" };
+      if (size > request.maxBytes) return failure("result_too_large");
       json += decoder.decode(chunk.value, { stream: true });
     }
     return { status: response.status, json: json + decoder.decode() };
   } catch {
-    return { reason: controller.signal.aborted ? "timeout" : "action_failed" };
+    return failure(controller.signal.aborted ? "timeout" : "action_failed");
   } finally {
     clearTimeout(timer);
     controller.abort();
