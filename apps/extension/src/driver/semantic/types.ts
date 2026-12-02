@@ -13,6 +13,7 @@ export interface DebuggerFrameSession {
   parentSessionId?: string;
   targetType: "page" | "iframe";
   ready: boolean;
+  url?: string;
 }
 
 export interface FrameTopologyEntry {

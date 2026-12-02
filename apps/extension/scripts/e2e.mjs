@@ -125,9 +125,10 @@ try {
   );
 
   const browser = { client, worker, panel };
+  await runCheckoutStop(browser, localService);
   await runSemanticElements(browser, localService);
   process.stdout.write(
-    "extension E2E passed: bounded semantic discovery, frame/shadow capture, deltas, ref fencing, and worker-eviction recovery\n",
+    "extension E2E passed: checkout refusal, page requests, bounded semantic discovery, frame/shadow capture, deltas, ref fencing, and worker-eviction recovery\n",
   );
 } catch (error) {
   if (chromeStderr.length > 0) process.stderr.write(chromeStderr);
@@ -176,6 +177,7 @@ async function startLocalService(directory) {
   const sessionSockets = new Map();
   let controlSocket = null;
   let browserEpoch = null;
+  let checkoutWrites = 0;
   const deviceId = "00000000-0000-4000-8000-0000000000e2";
   const key = await readFile(path.join(directory, "localhost.key"));
   const cert = await readFile(path.join(directory, "localhost.crt"));
@@ -206,6 +208,24 @@ async function startLocalService(directory) {
         "cache-control": "no-store",
       });
       response.end(semanticFramePage(url.searchParams.get("kind") ?? "same"));
+      return;
+    }
+    if (url.pathname === "/checkout-fixture") {
+      response.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "set-cookie": "fixture=present; Secure; HttpOnly; SameSite=Strict",
+      });
+      response.end(checkoutPage());
+      return;
+    }
+    if (url.pathname === "/checkout-fixture-json") {
+      if (request.method === "POST") checkoutWrites += 1;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        signedIn: request.headers.cookie?.includes("fixture=present") === true,
+        query: url.searchParams.get("search"),
+        writes: checkoutWrites,
+      }));
       return;
     }
     response.writeHead(404);
@@ -376,6 +396,27 @@ function semanticFramePage(kind) {
   return `<!doctype html><html><body><button type="button">${name}</button></body></html>`;
 }
 
+function checkoutPage() {
+  return `<!doctype html><html><body>
+    <form><button id="cash-order" type="submit">Confirm order</button></form>
+    <form>
+      <label>Billing note <input name="note"></label>
+      <label>Card number <input autocomplete="cc-number"></label>
+    </form>
+    <output aria-label="Input events: 0">0</output>
+    <script>
+      document.querySelector("#cash-order").focus();
+      const output = document.querySelector("output");
+      for (const name of ["focusin", "mousemove", "mousedown", "click", "keydown", "input"]) {
+        document.addEventListener(name, () => {
+          output.textContent = Number(output.textContent) + 1;
+          output.setAttribute("aria-label", "Input events: " + output.textContent);
+        });
+      }
+    </script>
+  </body></html>`;
+}
+
 function closureFence(frame) {
   return {
     sessionId: frame.sessionId,
@@ -385,7 +426,7 @@ function closureFence(frame) {
   };
 }
 
-async function provisionScenario(service, label, url) {
+async function provisionScenario(service, label, url, pageRequestWrites) {
   await service.waitForControl();
   const sequence = service.events.filter((event) => event.kind === "session_open").length + 1;
   const scenario = {
@@ -404,6 +445,7 @@ async function provisionScenario(service, label, url) {
     type: "provision",
     ...closureFence(scenario),
     allowedOrigins: [service.origin],
+    ...(pageRequestWrites === undefined ? {} : { pageRequestWrites }),
     policyVersion: 1,
     sessionTicket: `session-ticket-${sequence}`,
   });
@@ -459,6 +501,59 @@ function requireElementsResult(result, operation) {
     `${operation} did not return a successful semantic result: ${JSON.stringify(event)}`,
   );
   return event;
+}
+
+async function runCheckoutStop(browser, service) {
+  const path = "/checkout-fixture-json";
+  const { scenario } = await provisionScenario(
+    service,
+    "checkout",
+    `${service.origin}/checkout-fixture`,
+    [{ origin: service.origin, method: "POST", path }],
+  );
+  const elements = await captureCheckout();
+  const ref = (label) => {
+    const value = elements.find((element) => element.name === label)?.ref;
+    assert(typeof value === "string", `checkout fixture did not expose ${label}`);
+    return value;
+  };
+  for (const command of [
+    { type: "key", commandId: "checkout-focused", keys: "Enter" },
+    { type: "click", commandId: "checkout-cash", ref: ref("Confirm order") },
+    { type: "type", commandId: "checkout-card", ref: ref("Card number"), text: "fixture" },
+    { type: "type", commandId: "checkout-submit", ref: ref("Billing note"), text: "fixture", submit: true },
+  ]) {
+    const { frame } = await writeCommand(service, scenario, command, service.cursor());
+    assert(frame.event.ok === false && frame.event.reason === "payment_refused", `checkout did not refuse ${command.commandId}`);
+  }
+  const after = await captureCheckout();
+  assert(after.some((element) => element.name === "Input events: 0"), "checkout refusal dispatched an input event");
+
+  const { frame: read } = await readCommand(service, scenario, {
+    type: "page_request", commandId: "checkout-read", path, query: { search: "a & b" },
+  });
+  assert(read.event.type === "page_request_result" && read.event.body?.signedIn === true &&
+    read.event.body.query === "a & b" && read.event.body.writes === 0, "authenticated checkout JSON read failed");
+  const { frame: denied } = await writeCommand(service, scenario, {
+    type: "page_request", commandId: "checkout-denied", path, method: "DELETE",
+  }, service.cursor());
+  assert(denied.event.reason === "navigation_blocked", "unlisted checkout request method was accepted");
+  const { frame: written } = await writeCommand(service, scenario, {
+    type: "page_request", commandId: "checkout-write", path, method: "POST", body: { source: "fixture" },
+  }, service.cursor());
+  assert(written.event.type === "page_request_result" && written.event.body?.writes === 1, "approved checkout request did not run once");
+  await closeScenario(browser, service, scenario);
+
+  async function captureCheckout() {
+    return requireElementsResult(await readCommand(service, scenario, {
+      type: "capture_elements",
+      commandId: `checkout-capture-${service.cursor()}`,
+      scope: "document",
+      view: "all",
+      limit: 30,
+      changesOnly: false,
+    }), "snapshot").elements;
+  }
 }
 
 async function runSemanticElements(browser, service) {
@@ -746,6 +841,10 @@ async function runSemanticElements(browser, service) {
     `semantic median output reduction was below 70%: ${JSON.stringify(reductions)}`,
   );
 
+  await closeScenario(browser, service, scenario);
+}
+
+async function closeScenario(browser, service, scenario) {
   const closeCursor = service.cursor();
   service.sendControl({ type: "close_lease", ...closureFence(scenario) });
   await service.waitFor(

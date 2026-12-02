@@ -8,6 +8,7 @@ import {
   DeviceControlServerFrameSchema,
   DialogRecordSchema,
   EventSchema,
+  PAGE_REQUEST_BODY_MAX_BYTES,
   PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
   SessionClientFrameSchema,
@@ -40,6 +41,9 @@ describe("command result correlation", () => {
     expect(isCommandResultEvent("inspect_elements", "elements_result")).toBe(true);
     expect(isCommandResultEvent("continue_elements", "elements_result")).toBe(true);
     expect(isCommandResultEvent("get_tabs", "tabs_result")).toBe(true);
+    expect(isCommandResultEvent("page_request", "page_request_result")).toBe(true);
+    expect(isCommandResultEvent("page_request", "action_result")).toBe(true);
+    expect(isCommandResultEvent("click", "page_request_result")).toBe(false);
     expect(isCommandResultEvent("fill_secret", "action_result")).toBe(false);
     expect(isCommandType("fill_secret")).toBe(false);
   });
@@ -273,8 +277,8 @@ describe("isWriteCommand", () => {
     expect(isWriteCommand(switchTab)).toBe(true);
   });
 
-  it("agrees with the exported WRITE_COMMAND_TYPES tuple for every command type", () => {
-    // #given every command type in the union, as a representative command
+  it("agrees with WRITE_COMMAND_TYPES for fixed command types and a page request write", () => {
+    // #given representative commands
     const representatives: Command[] = [
       { type: "snapshot", commandId: "c", mode: "a11y" },
       { type: "navigate", commandId: "c", url: "https://example.com/" },
@@ -286,16 +290,75 @@ describe("isWriteCommand", () => {
       { type: "resolve_ref", commandId: "c", ref: "r" },
       { type: "get_tabs", commandId: "c" },
       { type: "switch_tab", commandId: "c", tabId: 1 },
+      { type: "page_request", commandId: "c", path: "/orders", method: "POST" },
     ];
 
-    // #then the predicate and the tuple classify identically - the tuple is
-    // the published source of truth downstream layers build on
+    // #then
     for (const cmd of representatives) {
       expect(isWriteCommand(cmd)).toBe(
         (WRITE_COMMAND_TYPES as readonly string[]).includes(cmd.type),
       );
     }
     expect(new Set(WRITE_COMMAND_TYPES).size).toBe(WRITE_COMMAND_TYPES.length);
+  });
+});
+
+describe("page_request protocol", () => {
+  const command = { type: "page_request", commandId: "request", path: "/orders" } as const;
+  const fence = { attemptId: "attempt", deadlineAt: "2030-01-01T00:00:00.000Z" };
+
+  it.each([undefined, "GET"] as const)("treats method %s as a read and rejects it in a write grant", (method) => {
+    // #given
+    const read = parseCommand({ ...command, ...(method === undefined ? {} : { method }) });
+
+    // #then
+    expect(isWriteCommand(read)).toBe(false);
+    expect(SessionServerFrameSchema.safeParse({ type: "command", ...fence, command: read }).success).toBe(true);
+    expect(SessionServerFrameSchema.safeParse({ type: "write_grant", ...fence, command: read }).success).toBe(false);
+  });
+
+  it("requires a write grant for a page_request that changes state", () => {
+    // #given
+    const write = { ...command, method: "POST", body: { operation: "example" } };
+
+    // #then
+    expect(SessionServerFrameSchema.safeParse({ type: "command", ...fence, command: write }).success).toBe(false);
+    const grant = { type: "write_grant", ...fence, command: write };
+    expect(SessionServerFrameSchema.parse(grant)).toEqual(grant);
+    expect(SessionServerFrameSchema.safeParse({
+      type: "write_prepare", ...fence, commandId: command.commandId,
+      commandType: "page_request", requestFingerprint: "a".repeat(64),
+    }).success).toBe(true);
+  });
+
+  it.each([
+    ["a body with the default method", { body: { operation: "example" } }],
+    ["a caller-supplied header", { method: "GET", headers: { authorization: "synthetic" } }],
+    ["a code field", { method: "POST", code: "synthetic" }],
+    ["an oversized JSON body", { method: "POST", body: "é".repeat(PAGE_REQUEST_BODY_MAX_BYTES / 2) }],
+  ] as const)("rejects %s", (_label, fields) => {
+    expect(CommandSchema.safeParse({ ...command, ...fields }).success).toBe(false);
+  });
+
+  it("refuses a write rule outside its provisioned lease origins", () => {
+    // #given
+    const provision = {
+      type: "provision",
+      sessionId: "session",
+      leaseId: "lease",
+      browserEpoch: "browser",
+      leaseEpoch: 1,
+      policyVersion: 1,
+      sessionTicket: "synthetic",
+      allowedOrigins: ["https://shop.example"],
+    };
+    const rule = { origin: "https://shop.example", path: "/orders", method: "POST" };
+
+    // #then
+    expect(DeviceControlServerFrameSchema.safeParse({ ...provision, pageRequestWrites: [rule] }).success).toBe(true);
+    expect(DeviceControlServerFrameSchema.safeParse({
+      ...provision, pageRequestWrites: [{ ...rule, origin: "https://other.example" }],
+    }).success).toBe(false);
   });
 });
 

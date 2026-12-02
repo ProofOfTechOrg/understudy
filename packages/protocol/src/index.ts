@@ -5,6 +5,7 @@ export const COMMAND_HTTP_BODY_MAX_BYTES = 128 * 1024;
 export const DEVICE_CONTROL_FRAME_MAX_BYTES = 64 * 1024;
 export const SESSION_RESULT_FRAME_MAX_BYTES = 16 * 1024 * 1024;
 export const ELEMENTS_RESULT_MAX_BYTES = 32 * 1024;
+export const PAGE_REQUEST_BODY_MAX_BYTES = 32 * 1024;
 export const MAX_ELEMENT_DESCRIPTORS = 200;
 export const MAX_SEMANTIC_NODES = 20_000;
 export const MAX_A11Y_NODES = 5_000;
@@ -181,6 +182,7 @@ export const ElementsFailureReasonSchema = z.enum([
   "cursor_expired",
   "invalid_cursor",
   "unsupported",
+  "security_check",
 ]);
 export type ElementsFailureReason = z.infer<typeof ElementsFailureReasonSchema>;
 
@@ -248,6 +250,8 @@ export const ActionFailureReasonSchema = z.enum([
   "timeout",
   "action_failed",
   "result_too_large",
+  "payment_refused",
+  "security_check",
 ]);
 export type ActionFailureReason = z.infer<typeof ActionFailureReasonSchema>;
 
@@ -272,6 +276,100 @@ export type DialogRecord = z.infer<typeof DialogRecordSchema>;
 const CommandBase = {
   commandId: IdSchema,
 };
+
+export const PageRequestWriteMethodSchema = z.enum(["POST", "PUT", "PATCH", "DELETE"]);
+export type PageRequestWriteMethod = z.infer<typeof PageRequestWriteMethodSchema>;
+
+export const PageRequestBodySchema: z.ZodType<z.infer<ReturnType<typeof z.json>>> = z.unknown().superRefine((value, ctx) => {
+  const pending = [{ value, depth: 0 }];
+  let count = 0;
+  while (pending.length > 0) {
+    const item = pending.pop()!;
+    if (item.depth > 32) {
+      ctx.addIssue({ code: "custom", message: "page request JSON exceeds depth 32" });
+      return;
+    }
+    if (typeof item.value === "object" && item.value !== null) {
+      const children = Object.values(item.value);
+      count += children.length;
+      if (count > PAGE_REQUEST_BODY_MAX_BYTES) {
+        ctx.addIssue({ code: "custom", message: "page request JSON exceeds the body limit" });
+        return;
+      }
+      for (const child of children) {
+        pending.push({ value: child, depth: item.depth + 1 });
+      }
+    }
+  }
+}).pipe(z.json().superRefine((value, ctx) => {
+  if (utf8ByteLength(JSON.stringify(value)) > PAGE_REQUEST_BODY_MAX_BYTES) {
+    ctx.addIssue({ code: "custom", message: "page request JSON exceeds the body limit" });
+  }
+}));
+
+const PageRequestFields = {
+  type: z.literal("page_request"),
+  path: UrlStringSchema,
+  query: z.record(utf8String(256).min(1), utf8String(2048)).superRefine((value, ctx) => {
+    if (utf8ByteLength(JSON.stringify(value)) > 8 * 1024) {
+      ctx.addIssue({ code: "custom", message: "page request query exceeds 8192 bytes" });
+    }
+  }).optional(),
+};
+
+export const PageRequestReadInputSchema = strictObject({
+  ...PageRequestFields,
+  method: z.literal("GET").optional(),
+});
+export const PageRequestWriteInputSchema = strictObject({
+  ...PageRequestFields,
+  method: PageRequestWriteMethodSchema,
+  body: PageRequestBodySchema.optional(),
+});
+
+const PageRequestCommandSchema = strictObject({
+  ...PageRequestFields,
+  ...CommandBase,
+  method: z.union([z.literal("GET"), PageRequestWriteMethodSchema]).optional(),
+  body: PageRequestBodySchema.optional(),
+}).superRefine((command, ctx) => {
+  if ((command.method === undefined || command.method === "GET") && command.body !== undefined) {
+    ctx.addIssue({ code: "custom", path: ["body"], message: "GET cannot carry a body" });
+  }
+});
+export type PageRequestCommand = z.infer<typeof PageRequestCommandSchema>;
+
+export function resolvePageRequestUrl(
+  origin: string,
+  path: string,
+  query?: PageRequestCommand["query"],
+): URL | null {
+  if (!path.startsWith("/") || path.startsWith("//") || /[\\?#\s\p{Cc}]/u.test(path)) {
+    return null;
+  }
+  try {
+    const url = new URL(path, origin);
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.origin !== origin) {
+      return null;
+    }
+    for (const [key, value] of Object.entries(query ?? {})) url.searchParams.append(key, value);
+    return utf8ByteLength(url.href) <= 8 * 1024 ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+export const PageRequestWritePolicySchema = z.array(strictObject({
+  origin: AllowedOriginSchema,
+  method: PageRequestWriteMethodSchema,
+  path: UrlStringSchema,
+}).superRefine((rule, ctx) => {
+  const url = resolvePageRequestUrl(rule.origin, rule.path);
+  if (url === null || url.pathname !== rule.path) {
+    ctx.addIssue({ code: "custom", message: "page request write rule requires a canonical origin and path" });
+  }
+})).max(32);
+export type PageRequestWritePolicy = z.infer<typeof PageRequestWritePolicySchema>;
 
 const WaitCommandSchema = strictObject({
   type: z.literal("wait"),
@@ -358,6 +456,7 @@ export const CommandSchema = z.discriminatedUnion("type", [
   strictObject({ type: z.literal("resolve_ref"), ...CommandBase, ref: RefSchema }),
   strictObject({ type: z.literal("get_tabs"), ...CommandBase }),
   strictObject({ type: z.literal("switch_tab"), ...CommandBase, tabId: NonnegativeIntSchema }),
+  PageRequestCommandSchema,
 ]);
 export type Command = z.infer<typeof CommandSchema>;
 export type CommandType = Command["type"];
@@ -369,12 +468,18 @@ export const WRITE_COMMAND_TYPES = [
   "navigate",
   "scroll",
   "switch_tab",
+  "page_request",
 ] as const satisfies readonly CommandType[];
 export type WriteCommandType = (typeof WRITE_COMMAND_TYPES)[number];
 const WRITE_COMMANDS = new Set<CommandType>(WRITE_COMMAND_TYPES);
 export const isWriteCommand = (
   command: Command,
-): command is Extract<Command, { type: WriteCommandType }> => WRITE_COMMANDS.has(command.type);
+): command is (
+  | Extract<Command, { type: Exclude<WriteCommandType, "page_request"> }>
+  | (PageRequestCommand & { method: PageRequestWriteMethod })
+) => command.type === "page_request"
+  ? command.method !== undefined && command.method !== "GET"
+  : WRITE_COMMANDS.has(command.type);
 
 export const PROTOCOL_CAPABILITIES = [
   "safe-write-v3",
@@ -384,6 +489,7 @@ export const PROTOCOL_CAPABILITIES = [
   "device-policy-v1",
   "owned-window-inventory-v1",
   "semantic-elements-v1",
+  "page-request-v1",
 ] as const;
 export const ProtocolCapabilitySchema = z.enum(PROTOCOL_CAPABILITIES);
 export type ProtocolCapability = z.infer<typeof ProtocolCapabilitySchema>;
@@ -451,6 +557,28 @@ const ActionResultSchema = strictObject({
   }
 });
 
+const PageRequestResultSchema = strictObject({
+  type: z.literal("page_request_result"),
+  ...CommandBase,
+  status: z.number().int().min(200).max(599),
+  body: PageRequestBodySchema.optional(),
+  bodyUnavailable: z.literal(true).optional(),
+}).superRefine((event, ctx) => {
+  if ((event.body === undefined) === (event.bodyUnavailable === undefined)) {
+    ctx.addIssue({ code: "custom", message: "page request result requires a body or a receipt" });
+  }
+});
+export type PageRequestResult = z.infer<typeof PageRequestResultSchema>;
+
+export function pageRequestReceipt(event: PageRequestResult): PageRequestResult {
+  return {
+    type: "page_request_result",
+    commandId: event.commandId,
+    status: event.status,
+    bodyUnavailable: true,
+  };
+}
+
 export const EventSchema = z.union([
   HelloEventSchema,
   strictObject({
@@ -473,6 +601,7 @@ export const EventSchema = z.union([
   }),
   ActionResultSchema,
   ElementsResultSchema,
+  PageRequestResultSchema,
   strictObject({
     type: z.literal("page_event"),
     kind: z.enum(["navigated", "load"]),
@@ -500,6 +629,7 @@ const COMMAND_RESULT_EVENT_TYPES = {
   resolve_ref: ["action_result"],
   get_tabs: ["tabs_result", "action_result"],
   switch_tab: ["action_result"],
+  page_request: ["page_request_result", "action_result"],
 } as const satisfies Record<CommandType, readonly EventType[]>;
 
 export function isCommandResultEvent(
@@ -538,6 +668,10 @@ export const SessionServerFrameSchema = z.discriminatedUnion("type", [
     type: z.literal("command"),
     ...CommandFenceShape,
     command: CommandSchema,
+  }).superRefine((frame, ctx) => {
+    if (frame.command.type === "page_request" && isWriteCommand(frame.command)) {
+      ctx.addIssue({ code: "custom", path: ["command"], message: "page request write requires a grant" });
+    }
   }),
   strictObject({
     type: z.literal("write_prepare"),
@@ -800,8 +934,13 @@ export const DeviceControlServerFrameSchema = z.discriminatedUnion("type", [
     leaseEpoch: NonnegativeIntSchema,
     browserEpoch: IdSchema,
     allowedOrigins: z.array(AllowedOriginSchema).min(1).max(32),
+    pageRequestWrites: PageRequestWritePolicySchema.optional(),
     policyVersion: NonnegativeIntSchema,
     sessionTicket: z.string().min(1).max(4 * 1024),
+  }).superRefine((frame, ctx) => {
+    if (frame.pageRequestWrites?.some((rule) => !frame.allowedOrigins.includes(rule.origin))) {
+      ctx.addIssue({ code: "custom", path: ["pageRequestWrites"], message: "write origins must be allowed for the lease" });
+    }
   }),
   strictObject({
     type: z.literal("policy_update"),

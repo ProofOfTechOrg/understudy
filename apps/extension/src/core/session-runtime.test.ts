@@ -278,6 +278,35 @@ describe("SessionRuntime write journal", () => {
     expect(peerSend.mock.calls).toEqual([[result]]);
   });
 
+  it("executes a page request write once after a matching prepare and concurrent grants", async () => {
+    // #given
+    const { values } = stubWriteStorage();
+    const runtime = new SessionRuntime(ASSIGNMENT, host());
+    const command = { type: "page_request", commandId: attempt.commandId, path: "/orders", method: "POST" } as const;
+    const response = { type: "page_request_result", commandId: command.commandId, status: 201, body: { count: 1 } } as const;
+    const pageRequest = vi.fn(async () => response);
+    const peerSend = vi.fn((_frame: unknown) => true);
+    Object.assign(runtime, { cdp: { pageRequest }, peer: { send: peerSend } });
+    const grant = { ...writeGrant(), command };
+
+    // #when
+    await runtime["onServerFrame"]({ type: "command", ...fence, attemptId: attempt.attemptId, deadlineAt: grant.deadlineAt, command });
+    await runtime["onServerFrame"](grant);
+    expect(pageRequest).not.toHaveBeenCalled();
+    await runtime["onServerFrame"]({ type: "write_prepare", ...attempt, deadlineAt: grant.deadlineAt, commandType: "page_request" });
+    await Promise.all([runtime["onServerFrame"](grant), runtime["onServerFrame"](grant)]);
+
+    // #then
+    expect(pageRequest).toHaveBeenCalledExactlyOnceWith(command, Date.parse(grant.deadlineAt));
+    expect(peerSend.mock.calls.at(-1)).toEqual([{ ...result, event: response }]);
+    expect(values[journalKey]).toEqual([{
+      ...attempt,
+      commandType: "page_request",
+      state: "completed_unacked",
+      event: { type: "page_request_result", commandId: command.commandId, status: 201, bodyUnavailable: true },
+    }]);
+  });
+
   it("marks a click with no durable result unknown after eviction without retrying or replaying it", async () => {
     const { storage, values } = stubWriteStorage();
     const { runtime, click, peerSend } = createClickRuntime();

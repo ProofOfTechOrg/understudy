@@ -1,4 +1,4 @@
-import type { Event } from "@understudy/protocol";
+import { pageRequestReceipt, type Event, type WriteCommandType } from "@understudy/protocol";
 import type { SessionStorageArea } from "./dedupe";
 
 export type WriteJournalState =
@@ -10,6 +10,7 @@ export type WriteJournalState =
 export interface WriteJournalRecord {
   attemptId: string;
   commandId: string;
+  commandType?: WriteCommandType;
   requestFingerprint: string;
   state: WriteJournalState;
   leaseId?: string;
@@ -33,6 +34,8 @@ export class WriteJournal {
     if (existing !== undefined) {
       if (
         existing.commandId !== record.commandId ||
+        ((existing.commandType === "page_request" || record.commandType === "page_request") &&
+          existing.commandType !== record.commandType) ||
         existing.requestFingerprint !== record.requestFingerprint
       ) {
         throw new Error("attempt journal conflict");
@@ -140,7 +143,8 @@ export class WriteJournal {
       ? (value as WriteJournalRecord[]).filter(
           (record) =>
             record.state !== "completed_unacked" ||
-            record.event?.type === "action_result",
+            record.event?.type === "action_result" ||
+            (record.event?.type === "page_request_result" && record.event.bodyUnavailable === true),
         )
       : [];
   }
@@ -152,11 +156,13 @@ export class WriteJournal {
 }
 
 function journalSafeEvent(event: Event): Event {
+  if (event.type === "page_request_result") return pageRequestReceipt(event);
   if (event.type !== "action_result") throw new Error("unsupported write result");
   return {
     type: "action_result",
     commandId: event.commandId,
     ok: event.ok,
+    ...(event.reason === undefined ? {} : { reason: event.reason }),
     ...(event.error === undefined ? {} : { error: "browser action failed" }),
     ...(event.simulated === undefined ? {} : { simulated: event.simulated }),
   };

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { PAGE_REQUEST_BODY_MAX_BYTES, type PageRequestWritePolicy } from "@understudy/protocol";
 import type { Protocol } from "devtools-protocol";
 import { CdpSession } from "./cdp";
 import type { RefRecord } from "./semantic/types";
@@ -80,6 +81,12 @@ function liveRefResponse(method: string, params?: { backendNodeId?: number }): u
       },
     };
   }
+  if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+  if (method === "DOM.resolveNode" || method === "Runtime.evaluate") {
+    const object = { objectId: "focused-node" };
+    return { object, result: object };
+  }
+  if (method === "Runtime.callFunctionOn") return { result: { value: { target: "allowed" } } };
   return {};
 }
 
@@ -284,6 +291,107 @@ describe("CdpSession.resolveRefCheck", () => {
 });
 
 describe("CdpSession keyboard dispatch", () => {
+  it.each(["Pay now", "Confirm order", "تأكيد الطلب", "الدفع عند الاستلام"])(
+    "refuses a click on the order control %s before input dispatch",
+    async (name) => {
+      // #given
+      const sendCommand = stubActionBrowser();
+      sendCommand.mockImplementation((_target, method: string, params) => {
+        const response = liveRefResponse(method, params);
+        if (method === "Accessibility.getPartialAXTree") {
+          const tree = response as Protocol.Accessibility.GetPartialAXTreeResponse;
+          tree.nodes[0]!.role = { type: "role", value: "button" };
+          tree.nodes[0]!.name = { type: "computedString", value: name };
+        }
+        return Promise.resolve(response);
+      });
+      const session = await CdpSession.create(7, TEST_SCOPE);
+      seedTestRefs(session, [[testRef(0, 1), 42]], { role: "button", name });
+
+      // #when
+      const result = await session.click("order", testRef(0, 1));
+
+      // #then
+      expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+      expect(sendCommand.mock.calls.some((call) => String(call[1]).startsWith("Input.")))
+        .toBe(false);
+    },
+  );
+
+  it.each(["cc-number", "billing cc-exp-month", "cc-csc"])(
+    "refuses typing into %s before focusing the field",
+    async (autocomplete) => {
+      // #given
+      const sendCommand = stubActionBrowser();
+      sendCommand.mockImplementation((_target, method: string, params) => {
+        const response = liveRefResponse(method, params);
+        if (method === "DOM.describeNode") {
+          const { node } = response as Protocol.DOM.DescribeNodeResponse;
+          node.attributes = ["type", "text", "autocomplete", autocomplete];
+        }
+        return Promise.resolve(response);
+      });
+      const session = await CdpSession.create(7, TEST_SCOPE);
+      seedTestRefs(session, [[testRef(0, 1), 42]]);
+
+      // #when
+      const result = await session.type("card", testRef(0, 1), "synthetic input");
+
+      // #then
+      expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+      expect(sendCommand.mock.calls.some((call) => call[1] === "DOM.focus" || call[1] === "Input.insertText"))
+        .toBe(false);
+    },
+  );
+
+  it.each(["Enter", "NumpadEnter", "Space", " "])(
+    "refuses %j on the focused order-placement control without a ref",
+    async (keys) => {
+      // #given
+      const sendCommand = stubActionBrowser();
+      sendCommand.mockImplementation((_target, method: string, params) => {
+        const response = liveRefResponse(method, params);
+        if (method === "Accessibility.getPartialAXTree") {
+          const tree = response as Protocol.Accessibility.GetPartialAXTreeResponse;
+          tree.nodes[0]!.role = { type: "role", value: "button" };
+          tree.nodes[0]!.name = { type: "computedString", value: "Place order" };
+        }
+        return Promise.resolve(response);
+      });
+      const session = await CdpSession.create(7, TEST_SCOPE);
+      session.mainFrameId = "frame-1";
+
+      // #when
+      const result = await session.key("focused-order", keys);
+
+      // #then
+      expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+      expect(sendCommand.mock.calls.some((call) => call[1] === "Input.dispatchKeyEvent")).toBe(false);
+    },
+  );
+
+  it("refuses typing in a payment-provider iframe before focus", async () => {
+    // #given
+    const sendCommand = stubActionBrowser();
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    seedTestRefs(session, [[testRef(0, 1), 42]]);
+    session.frameSessions.set("frame-1", {
+      targetId: "frame-1",
+      frameId: "frame-1",
+      targetType: "iframe",
+      ready: true,
+      url: "https://js.stripe.com/embedded/field",
+    });
+
+    // #when
+    const result = await session.type("provider", testRef(0, 1), "synthetic input");
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+    expect(sendCommand.mock.calls.some((call) => call[1] === "DOM.focus" || call[1] === "Input.insertText"))
+      .toBe(false);
+  });
+
   it("submits typed text with Enter's carriage-return key event", async () => {
     const sendCommand = stubActionBrowser();
     const session = await CdpSession.create(7, TEST_SCOPE);
@@ -1242,6 +1350,143 @@ describe("CdpSession unattended containment", () => {
   });
 });
 
+describe("CdpSession page_request", () => {
+  const origin = "https://shop.example";
+  const request = { type: "page_request", commandId: "request", path: "/orders" } as const;
+
+  async function requestSession({
+    allowedOrigins = [origin],
+    writes = [],
+    liveOrigin = origin,
+    fetchPage = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ orders: [] })),
+  }: {
+    allowedOrigins?: string[];
+    writes?: PageRequestWritePolicy;
+    liveOrigin?: string;
+    fetchPage?: ReturnType<typeof vi.fn<(url: string, init: RequestInit) => Promise<Response>>>;
+  } = {}) {
+    const sendCommand = stubActionBrowser();
+    sendCommand.mockImplementation(async (_target, method: string, params: unknown) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "frame-1", loaderId: "loader", url: `${origin}/checkout` } } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        const call = params as { functionDeclaration: string; arguments: [{ value: unknown }] };
+        const run = new Function("fetch", "self", "location", `return (${call.functionDeclaration});`)(
+          fetchPage,
+          { origin: liveOrigin },
+          { origin: liveOrigin },
+        ) as (data: unknown) => Promise<unknown>;
+        return { result: { value: await run(call.arguments[0].value) } };
+      }
+      return liveRefResponse(method);
+    });
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    await session.enableUnattendedContainment(allowedOrigins, writes);
+    return { session, fetchPage };
+  }
+
+  it("uses one credentialed same-origin GET with a data-only query and returns JSON", async () => {
+    // #given
+    const { session, fetchPage } = await requestSession();
+
+    // #when
+    const result = await session.pageRequest({ ...request, query: { search: 'a&b="c"' } });
+
+    // #then
+    expect(result).toEqual({ type: "page_request_result", commandId: "request", status: 200, body: { orders: [] } });
+    expect(fetchPage.mock.calls).toEqual([[
+      `${origin}/orders?search=a%26b%3D%22c%22`,
+      expect.objectContaining({ method: "GET", mode: "same-origin", credentials: "same-origin", redirect: "manual" }),
+    ]]);
+  });
+
+  it.each(["https://other.example/orders", "//other.example/orders", "/\\other.example/orders"])(
+    "refuses a cross-origin target %s even when both origins are allowed",
+    async (path) => {
+      // #given
+      const { session, fetchPage } = await requestSession({ allowedOrigins: [origin, "https://other.example"] });
+
+      // #when
+      const result = await session.pageRequest({ ...request, path });
+
+      // #then
+      expect(result).toMatchObject({ ok: false, reason: "navigation_blocked" });
+      expect(fetchPage).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses requests from a page outside the session origins", async () => {
+    // #given
+    const { session, fetchPage } = await requestSession({ allowedOrigins: ["https://other.example"] });
+
+    // #when
+    const result = await session.pageRequest(request);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(fetchPage).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the live document origin before fetch", async () => {
+    // #given
+    const { session, fetchPage } = await requestSession({ liveOrigin: "https://other.example" });
+
+    // #when
+    const result = await session.pageRequest(request);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(fetchPage).not.toHaveBeenCalled();
+  });
+
+  it("enforces the write policy by exact method and endpoint before fetch", async () => {
+    // #given
+    const { session, fetchPage } = await requestSession({ writes: [{ origin, path: "/orders", method: "POST" }] });
+
+    // #when
+    const deniedMethod = await session.pageRequest({ ...request, method: "DELETE" });
+    const deniedPath = await session.pageRequest({ ...request, path: "/orders/other", method: "POST" });
+    const permitted = await session.pageRequest({ ...request, method: "POST", body: { operation: "example" } });
+
+    // #then
+    expect(deniedMethod).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(deniedPath).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(permitted).toMatchObject({ type: "page_request_result", status: 200 });
+    expect(fetchPage.mock.calls).toEqual([[
+      `${origin}/orders`,
+      expect.objectContaining({ method: "POST", body: '{"operation":"example"}' }),
+    ]]);
+  });
+
+  it("refuses a redirect response without issuing another fetch", async () => {
+    // #given
+    const fetchPage = vi.fn(async (_url: string, _init: RequestInit) => Response.redirect("https://other.example/orders"));
+    const { session } = await requestSession({ fetchPage });
+
+    // #when
+    const result = await session.pageRequest(request);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(fetchPage).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a streamed JSON body larger than the result limit", async () => {
+    // #given
+    const fetchPage = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json({ orders: "é".repeat(PAGE_REQUEST_BODY_MAX_BYTES / 2) }),
+    );
+    const { session } = await requestSession({ fetchPage });
+
+    // #when
+    const result = await session.pageRequest(request);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "result_too_large" });
+  });
+});
+
 describe("CdpSession OOPIF routing", () => {
   it("initializes nested iframe sessions and routes ref validation and actions through them", async () => {
     const sendCommand = vi.fn(
@@ -1268,7 +1513,7 @@ describe("CdpSession OOPIF routing", () => {
                 nodeId: "live-button",
                 ignored: false,
                 role: { type: "role", value: "button" },
-                name: { type: "computedString", value: "Pay" },
+                name: { type: "computedString", value: "Buy now" },
                 backendDOMNodeId: params?.backendNodeId,
                 properties: [
                   {
@@ -1297,7 +1542,7 @@ describe("CdpSession OOPIF routing", () => {
         if (method === "DOM.getBoxModel") {
           return { model: { content: [0, 0, 10, 0, 10, 10, 0, 10] } };
         }
-        return {};
+        return liveRefResponse(method, params);
       },
     );
     vi.stubGlobal("browser", {
@@ -1331,7 +1576,7 @@ describe("CdpSession OOPIF routing", () => {
             actions: new Set(["click", "inspect"]),
             fingerprint: {
               role: "button",
-              name: "Pay",
+              name: "Buy now",
               tagName: "button",
               domMetadataKnown: true,
               hidden: false,
@@ -1356,6 +1601,9 @@ describe("CdpSession OOPIF routing", () => {
           [
             "Accessibility.getPartialAXTree",
             "DOM.describeNode",
+            "Page.createIsolatedWorld",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
             "DOM.getBoxModel",
             "Input.dispatchMouseEvent",
           ].includes(call[1] as string),

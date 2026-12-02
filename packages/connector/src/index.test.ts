@@ -106,6 +106,28 @@ describe("grant gate (fail closed)", () => {
 });
 
 describe("act", () => {
+  it("requires approval for a page request write and replays its HTTP receipt without JSON", async () => {
+    // #given
+    const fetchSpy = vi.fn().mockResolvedValue(eventResponse({
+      type: "page_request_result", commandId: "reply", status: 201, body: { records: [1] },
+    }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const { act } = createBrowserConnectors(ENV, stores());
+    const input: ActInput = { sessionId: "s-1", action: { type: "page_request", path: "/orders", method: "POST" } };
+
+    // #when
+    await expect(callBrowserWrite(act, input, undefined, "write")).rejects.toThrowError(ConnectorPolicyError);
+    const grant = grantFor(BROWSER_ACT_CONNECTOR);
+    const output = await callBrowserWrite(act, input, grant, "write");
+    const replay = await callBrowserWrite(act, input, grant, "write");
+
+    // #then
+    const receipt = { ok: true, pageResponse: { status: 201, bodyUnavailable: true } };
+    expect(output).toEqual(receipt);
+    expect(replay).toEqual(receipt);
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
   it("executes with the grant: bearer auth, /v1 route, protocol command; replays on the same key", async () => {
     const fetchSpy = vi.fn().mockResolvedValue(
       eventResponse({ type: "action_result", commandId: "c1", ok: true, url: "https://portal.example/" }),
@@ -159,6 +181,17 @@ describe("observe (read - no grant, no idempotency)", () => {
     const { observe } = createBrowserConnectors(ENV, stores());
     return callConnector(observe, { sessionId: "s-1", read }, undefined);
   }
+
+  it("returns page request JSON on the read path", async () => {
+    // #when
+    const output = await observeRead(
+      { type: "page_request", path: "/orders" },
+      { type: "page_request_result", commandId: "reply", status: 200, body: { records: [1] } },
+    );
+
+    // #then
+    expect(output).toEqual({ pageResponse: { status: 200, body: { records: [1] } } });
+  });
 
   it("snapshot returns the a11y tree", async () => {
     const tree = [{ ref: "opaque-tree-ref", role: "button", name: "Go" }];

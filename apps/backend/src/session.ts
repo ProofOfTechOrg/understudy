@@ -10,6 +10,8 @@ import {
   isCommandType,
   isCommandResultEvent,
   isWriteCommand,
+  pageRequestReceipt,
+  resolvePageRequestUrl,
   safeParseEvent,
   safeParseSessionClientFrame,
   utf8ByteLength,
@@ -18,6 +20,7 @@ import type {
   Command,
   CommandState,
   Event,
+  PageRequestResult,
   SessionClientFrame,
   SessionServerFrame,
   TabInfo,
@@ -68,6 +71,8 @@ const RECENT_DIALOGS_CAP = 50;
 const PREPARE_DEADLINE_MS = 5_000;
 const EXECUTION_DEADLINE_MS = 25_000;
 const SYNCHRONOUS_WAIT_MS = 20_000;
+const PAGE_REQUEST_BODY_TTL_MS = 60_000;
+const MAX_PAGE_REQUEST_BODIES = 16;
 const LegacyDialogEventSchema = z
   .object({
     type: z.literal("dialog"),
@@ -122,6 +127,7 @@ export class SessionAgent extends Agent<Env, SessionState> {
   private readonly coordinator: CfSessionCoordinator;
   private readonly stateWaiters = new Map<string, Set<() => void>>();
   private readonly connectionWaiters = new Set<(connected: boolean) => void>();
+  private readonly pageRequestBodies = new Map<string, { event: PageRequestResult; expiresAt: number }>();
 
   constructor(ctx: AgentContext, env: Env) {
     super(ctx, env);
@@ -495,13 +501,17 @@ export class SessionAgent extends Agent<Env, SessionState> {
             row.dry_run === 1 && row.is_write === 1 && frame.event.type === "action_result"
               ? { ...frame.event, simulated: true }
               : frame.event;
+          const recorded = event.type === "page_request_result" ? pageRequestReceipt(event) : event;
           this.sql`
             UPDATE command_journal
-            SET state = 'completed', result_json = ${JSON.stringify(event)},
+            SET state = 'completed', result_json = ${JSON.stringify(recorded)},
                 updated_at = ${now}
             WHERE attempt_id = ${frame.attemptId} AND state = 'granted'
               AND execution_deadline_at > ${now}
           `;
+          if (event.type === "page_request_result" && event.body !== undefined) {
+            this.rememberPageRequestBody(row.attempt_id, event);
+          }
           this.notifyAttempt(frame.attemptId);
         } else if (
           row?.state === "granted" &&
@@ -617,6 +627,9 @@ export class SessionAgent extends Agent<Env, SessionState> {
   async dispatch(command: Command, dryRun?: boolean): Promise<DispatchOutcome> {
     try {
       if (this.isTerminalSession()) return this.terminalDispatchOutcome();
+      if (command.type === "page_request") {
+        return { ok: true, event: { type: "action_result", commandId: command.commandId, ok: false, reason: "unsupported" } };
+      }
       const fingerprint = await requestFingerprint(command, dryRun === true);
       if (this.isTerminalSession()) return this.terminalDispatchOutcome();
       const tombstone = legacyTombstone(command, fingerprint);
@@ -670,6 +683,27 @@ export class SessionAgent extends Agent<Env, SessionState> {
       (this.state.mode === "attended" && this.state.attachmentId === null)
     ) {
       return { kind: "not_connected", commandId: command.commandId };
+    }
+    if (command.type === "page_request") {
+      const lease = this.state.unattended;
+      if (
+        lease === undefined ||
+        this.state.protocolVersion !== PROTOCOL_VERSION ||
+        !(this.state.capabilities ?? []).includes("page-request-v1")
+      ) {
+        return { kind: "unsupported", commandId: command.commandId, capability: "page-request-v1" };
+      }
+      const pageUrl = this.state.currentUrl ?? this.state.tabs[0]?.url;
+      const origin = pageUrl === undefined ? null : URL.parse(pageUrl)?.origin;
+      if (!origin || !lease.allowedOrigins.includes(origin) ||
+        resolvePageRequestUrl(origin, command.path, command.query) === null) {
+        return { kind: "terminal", event: {
+          type: "action_result",
+          commandId: command.commandId,
+          ok: false,
+          reason: "navigation_blocked",
+        } };
+      }
     }
     if (
       isWriteCommand(command) &&
@@ -951,7 +985,7 @@ export class SessionAgent extends Agent<Env, SessionState> {
     return {
       commandId,
       status: row.state,
-      ...(row.result_json === null ? {} : { event: JSON.parse(row.result_json) as Event }),
+      ...(row.result_json === null ? {} : { event: this.completedEvent(row) }),
       safeToRetry: row.state === "not_started" || row.state === "timed_out",
     };
   }
@@ -1295,8 +1329,7 @@ export class SessionAgent extends Agent<Env, SessionState> {
   private outcomeForRow(row: CommandRow, statusUrl: string): V2DispatchOutcome {
     switch (row.state) {
       case "completed": {
-        if (row.result_json === null) throw new Error("completed command is missing its result");
-        return { kind: "terminal", event: JSON.parse(row.result_json) as Event };
+        return { kind: "terminal", event: this.completedEvent(row) };
       }
       case "not_started":
         return { kind: "not_started", commandId: row.command_id, safeToRetry: true };
@@ -1309,6 +1342,23 @@ export class SessionAgent extends Agent<Env, SessionState> {
       case "granted":
         return this.pendingOutcome(row.command_id, statusUrl);
     }
+  }
+
+  private completedEvent(row: CommandRow): Event {
+    if (row.result_json === null) throw new Error("completed command is missing its result");
+    const body = this.pageRequestBodies.get(row.attempt_id);
+    if (body !== undefined && body.expiresAt > Date.now()) return body.event;
+    this.pageRequestBodies.delete(row.attempt_id);
+    return JSON.parse(row.result_json) as Event;
+  }
+
+  private rememberPageRequestBody(attemptId: string, event: PageRequestResult): void {
+    if (this.pageRequestBodies.size >= MAX_PAGE_REQUEST_BODIES) {
+      const oldest = this.pageRequestBodies.keys().next().value;
+      if (oldest !== undefined) this.pageRequestBodies.delete(oldest);
+    }
+    this.pageRequestBodies.set(attemptId, { event, expiresAt: Date.now() + PAGE_REQUEST_BODY_TTL_MS });
+    setTimeout(() => this.pageRequestBodies.delete(attemptId), PAGE_REQUEST_BODY_TTL_MS);
   }
 
   private continuationOutcome(

@@ -928,6 +928,64 @@ describe("hello resync", () => {
 });
 
 describe("protocol-v3 command result correlation", () => {
+  it("requires the page-request capability before dispatching a request", async () => {
+    // #given
+    const sessionId = crypto.randomUUID();
+    const stub = await getSessionStub(sessionId);
+    await runInDurableObject(stub, async (instance: SessionAgent) => {
+      await instance.initializeUnattended("tenantA", unattendedLease(sessionId));
+      setAuthoritative(instance);
+      instance.setState({ ...instance.state, protocolVersion: 3, capabilities: ["safe-write-v3"] });
+      Object.assign(instance, { getConnections: () => [FAKE_CONNECTION] });
+
+      // #then
+      await expect(instance.dispatchV2(
+        { type: "page_request", commandId: "page-request", path: "/orders" },
+        false,
+        "actor",
+        "https://example.test/status",
+      )).resolves.toEqual({ kind: "unsupported", commandId: "page-request", capability: "page-request-v1" });
+    });
+  });
+
+  it("returns page request JSON during polling and persists only the response receipt", async () => {
+    // #given
+    const sessionId = crypto.randomUUID();
+    const stub = await getSessionStub(sessionId);
+    await runInDurableObject(stub, async (instance: SessionAgent) => {
+      const lease = unattendedLease(sessionId);
+      const { leaseId, leaseEpoch, browserEpoch } = lease;
+      await instance.initializeUnattended("tenantA", lease);
+      setAuthoritative(instance);
+      const attempt = seedAttempt(instance, { state: "granted", commandType: "page_request", dryRun: false, isWrite: true });
+      const event = {
+        type: "page_request_result",
+        commandId: attempt.commandId,
+        status: 201,
+        body: { records: [1] },
+      };
+
+      // #when
+      await instance.onMessage(FAKE_CONNECTION, JSON.stringify({
+        type: "command_result",
+        attemptId: attempt.attemptId,
+        commandId: attempt.commandId,
+        leaseId, leaseEpoch, browserEpoch, event,
+      }));
+
+      // #then
+      await expect(instance.getCommandStatus(attempt.commandId)).resolves.toEqual({
+        commandId: attempt.commandId, status: "completed", safeToRetry: false, event,
+      });
+      const row = instance.sql<{ result_json: string }>`
+        SELECT result_json FROM command_journal WHERE command_id = ${attempt.commandId}
+      `[0];
+      expect(JSON.parse(row!.result_json)).toEqual({
+        type: "page_request_result", commandId: attempt.commandId, status: 201, bodyUnavailable: true,
+      });
+    });
+  });
+
   it("permits legacy snapshot fallback only for a protocol-1/2 peer", async () => {
     const stub = await getSessionStub(crypto.randomUUID());
     await runInDurableObject(stub, async (instance: SessionAgent) => {

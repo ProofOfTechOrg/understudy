@@ -3,9 +3,9 @@ import type { Protocol } from "devtools-protocol";
 import type { ElementsResult } from "@understudy/protocol";
 import { CdpSession } from "../cdp";
 
-function domSnapshot() {
+function domSnapshot(challenge?: "code" | "captcha") {
   return {
-    strings: ["main", "HTML", "BUTTON"],
+    strings: ["main", "HTML", "BUTTON", "INPUT", "autocomplete", "one-time-code"],
     documents: [
       {
         frameId: 0,
@@ -13,9 +13,9 @@ function domSnapshot() {
         scrollOffsetY: 0,
         nodes: {
           backendNodeId: [1, 11, 12, 13, 14],
-          nodeName: [1, 2, 2, 2, 2],
+          nodeName: [1, challenge === "code" ? 3 : 2, 2, 2, 2],
           parentIndex: [-1, 0, 0, 0, 0],
-          attributes: [[], [], [], [], []],
+          attributes: [[], challenge === "code" ? [4, 5] : [], [], [], []],
           isClickable: { index: [1, 2, 3, 4] },
         },
         layout: {
@@ -61,7 +61,7 @@ function fullAxTree(capture: number): { nodes: Protocol.Accessibility.AXNode[] }
   };
 }
 
-function semanticBrowser(): ReturnType<typeof vi.fn> {
+function semanticBrowser(challenge?: "code" | "captcha"): ReturnType<typeof vi.fn> {
   let capture = 0;
   const sendCommand = vi.fn(
     async (_target, method: string, params?: { backendNodeId?: number }) => {
@@ -76,7 +76,7 @@ function semanticBrowser(): ReturnType<typeof vi.fn> {
           },
         };
       }
-      if (method === "DOMSnapshot.captureSnapshot") return domSnapshot();
+      if (method === "DOMSnapshot.captureSnapshot") return domSnapshot(challenge);
       if (method === "Page.getLayoutMetrics") {
         return {
           cssVisualViewport: {
@@ -93,7 +93,14 @@ function semanticBrowser(): ReturnType<typeof vi.fn> {
       }
       if (method === "Accessibility.getFullAXTree") {
         capture += 1;
-        return fullAxTree(capture);
+        const tree = fullAxTree(capture);
+        const signal = tree.nodes[1]!;
+        if (challenge === "code") signal.role = { type: "role", value: "textbox" };
+        if (challenge === "captcha") {
+          signal.role = { type: "role", value: "heading" };
+          signal.name = { type: "computedString", value: "Verify you are human" };
+        }
+        return tree;
       }
       if (method === "Accessibility.getPartialAXTree") {
         const backendNodeId = params?.backendNodeId ?? 11;
@@ -164,6 +171,25 @@ afterEach(() => {
 });
 
 describe("CdpSession semantic results", () => {
+  it.each(["code", "captcha"] as const)("reports a %s challenge as a nonretryable security check", async (challenge) => {
+    // #given
+    semanticBrowser(challenge);
+    const session = await CdpSession.create(7, "semantic");
+
+    // #when
+    const result = await session.captureElements("check", "document", "interactive", 2, false);
+
+    // #then
+    expect(result).toEqual({
+      type: "elements_result",
+      commandId: "check",
+      operation: "snapshot",
+      status: "error",
+      reason: "security_check",
+      retryable: false,
+    });
+  });
+
   it("paginates immutable results and keeps find, inspect, and next capture-free", async () => {
     const sendCommand = semanticBrowser();
     const session = await CdpSession.create(7, "semantic");
