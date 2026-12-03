@@ -86,6 +86,10 @@ The Deploy workflow attempts a staging update after every `dev` push. The `stagi
 
 Use the guarded production wrapper for the first protocol-3 cutover and any later compatibility-contract change. It validates the protocol-3 device map, published extension, canary credential, immutable source snapshot, Worker provenance, and deployment evidence. Follow the [production rollout runbook](docs/unattended-production-rollout.md).
 
+For protocol changes, deploy Smart Compliance Platform's matching protocol fork
+before promoting the Understudy release to `master` and submitting the store
+build. Follow the [extension release order](apps/extension/RUNBOOK.md#release-a-protocol-change).
+
 ## Preserve attended proof history
 
 The completed attended design and production proof remain in Git at Understudy `master@797d0e489df2772d0f5d597141982547861881bb` and Metamind `master@0814deb`. Attended mode remains compatible in the current extension and API.

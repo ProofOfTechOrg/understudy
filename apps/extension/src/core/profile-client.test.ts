@@ -11,6 +11,9 @@ const CONFIG: ProfileConfig = {
   policyVersion: 1,
 };
 const EPOCH = "browser-epoch-1";
+const UNDERSTUDY_ORIGIN = "https://understudy.proofof.tech";
+const SCP_ORIGIN = "https://browser.nomixhq.com";
+const STORE_SERVICE_ORIGINS = [UNDERSTUDY_ORIGIN, SCP_ORIGIN];
 
 type Listener = (event: Event & { code?: number; data?: unknown }) => void;
 
@@ -224,7 +227,7 @@ describe("ProfileClient generation fencing", () => {
       deviceId: CONFIG.deviceId,
       policyVersion: 1,
     });
-    await expect(client.pairingCredential()).resolves.toBe(CONFIG.deviceCredential);
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBe(CONFIG.deviceCredential);
     expect(fixture.local.policyVersion).toBe(1);
   });
 
@@ -671,8 +674,8 @@ describe("ProfileClient generation fencing", () => {
       }),
     );
     await expect(
-      client.pairingTransitionPersisted(replacement),
-    ).resolves.toBe(true);
+      client.persistedPairingTransition(replacement),
+    ).resolves.toBe("active");
   });
 
   it("discards a stale revoked identity before activating its fresh device", async () => {
@@ -875,7 +878,7 @@ describe("ProfileClient generation fencing", () => {
 
     expect(fixture.local.unattendedEnabled).toBe(false);
     expect(fixture.local["understudy:credentialRevoked"]).toBe(true);
-    await expect(client.pairingCredential()).resolves.toBeUndefined();
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBeUndefined();
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
@@ -888,7 +891,7 @@ describe("ProfileClient generation fencing", () => {
 
     expect(client.currentStatus()).toBe("error");
     expect(fixture.local["understudy:credentialRevoked"]).toBe(true);
-    await expect(client.pairingCredential()).resolves.toBeUndefined();
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBeUndefined();
   });
 
   it("releases a provision that finishes after Stop All without acknowledging provision", async () => {
@@ -1108,7 +1111,7 @@ describe("ProfileClient generation fencing", () => {
     await vi.waitFor(() => expect(sessionSocket.closeCount).toBe(1));
     await vi.waitFor(() => expect(client.sessions.assignments()).toEqual([]));
     expect(fixture.local["understudy:credentialRevoked"]).toBe(true);
-    await expect(client.pairingCredential()).resolves.toBeUndefined();
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBeUndefined();
   });
 });
 
@@ -1129,11 +1132,11 @@ describe("ProfileClient startup cleanup", () => {
     expect(client.currentStatus()).toBe("disabled");
   });
 
-  it("rejects configuration outside a build-pinned service origin", () => {
+  it("rejects configuration outside the build-pinned service origins", () => {
     const fixture = installBrowser();
     const client = new ProfileClient(
       undefined,
-      "https://understudy.proofof.tech",
+      STORE_SERVICE_ORIGINS,
     );
 
     expect(() => client.configure(CONFIG)).toThrow(
@@ -1142,7 +1145,7 @@ describe("ProfileClient startup cleanup", () => {
     expect(fixture.localArea.set).not.toHaveBeenCalled();
   });
 
-  it("discards a persisted profile outside a build-pinned service origin", async () => {
+  it("discards a persisted profile outside the build-pinned service origins", async () => {
     const fixture = installBrowser({
       local: persistedConfig(CONFIG),
       session: { "understudy:browserEpoch": EPOCH },
@@ -1151,7 +1154,7 @@ describe("ProfileClient startup cleanup", () => {
     vi.stubGlobal("fetch", fetchMock);
     const client = new ProfileClient(
       undefined,
-      "https://understudy.proofof.tech",
+      STORE_SERVICE_ORIGINS,
     );
 
     await client.start();
@@ -1162,6 +1165,39 @@ describe("ProfileClient startup cleanup", () => {
     expect(fixture.local.deviceCredential).toBeUndefined();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+
+  it("restores an SCP profile and connects through its stored service origin", async () => {
+    installBrowser({
+      local: persistedConfig({ ...CONFIG, serviceOrigin: SCP_ORIGIN }),
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    const fetchMock = vi.fn(async () => ticketResponse());
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
+
+    await client.start();
+
+    expect(client.publicConfig()).toMatchObject({ serviceOrigin: SCP_ORIGIN });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://browser.nomixhq.com/v1/device/connect-ticket",
+      expect.objectContaining({ method: "POST", redirect: "error" }),
+    );
+    expect(FakeWebSocket.instances[0]?.url).toMatch(
+      /^wss:\/\/browser\.nomixhq\.com\/agents\/device\/device\?ticket=/,
+    );
+  });
+
+  it("offers the current credential as pairing proof only at its own service origin", async () => {
+    installBrowser({
+      local: persistedConfig({ ...CONFIG, serviceOrigin: UNDERSTUDY_ORIGIN }),
+    });
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
+
+    await expect(client.pairingCredential(UNDERSTUDY_ORIGIN))
+      .resolves.toBe(CONFIG.deviceCredential);
+    await expect(client.pairingCredential(SCP_ORIGIN)).resolves.toBeUndefined();
   });
 
   it("retains and resends a closure until the backend acknowledges its exact fence", async () => {
@@ -1214,6 +1250,70 @@ describe("ProfileClient startup cleanup", () => {
       ).closedOutbox,
     ).toEqual([]);
     await vi.waitFor(() => expect(client.currentStatus()).toBe("disabled"));
+  });
+
+  it("sends an orphaned window's closure to the previous service before switching", async () => {
+    // #given
+    const closure = {
+      sessionId: "session-orphaned",
+      leaseId: "lease-orphaned",
+      leaseEpoch: 1,
+      browserEpoch: EPOCH,
+    };
+    const fixture = installBrowser({
+      local: persistedConfig({
+        ...CONFIG,
+        serviceOrigin: UNDERSTUDY_ORIGIN,
+        unattendedEnabled: false,
+      }),
+      session: {
+        "understudy:browserEpoch": EPOCH,
+        "understudy:assignments": {
+          version: 4,
+          assignments: [],
+          ownedWindows: [{ ...closure, tabId: 7, windowId: 3 }],
+          closedOutbox: [],
+          vacatedLeases: [],
+        },
+      },
+    });
+    fixture.removeWindow.mockRejectedValue(new Error("window still exists"));
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
+    await client.start();
+    expect(client.sessions.assignments()).toEqual([]);
+    expect(client.sessions.closureOutbox()).toEqual([]);
+    expect(client.sessions.ownedWindows()).toHaveLength(1);
+
+    // #when
+    const replacement = {
+      ...CONFIG,
+      serviceOrigin: SCP_ORIGIN,
+      deviceCredential: "new-credential",
+    };
+    await expect(client.configurePaired(replacement, undefined)).rejects.toThrow(
+      "paired profile configuration was superseded",
+    );
+
+    // #then
+    await expect(client.persistedPairingTransition(replacement)).resolves.toBe("staged");
+    await expect(client.persistedPairingTransition({
+      ...replacement,
+      deviceCredential: "unrelated-credential",
+    })).resolves.toBeNull();
+    expect(fixture.local.serviceOrigin).toBe(UNDERSTUDY_ORIGIN);
+    const cleanup = FakeWebSocket.instances.at(-1);
+    expect(cleanup?.url).toMatch(/^wss:\/\/understudy\.proofof\.tech\//);
+    fixture.removeWindow.mockResolvedValue(undefined);
+    cleanup?.open();
+    await vi.waitFor(() =>
+      expect(cleanup?.sent).toContainEqual({ type: "closed", ...closure }),
+    );
+    cleanup?.message({ type: "closed_ack", ...closure });
+    await vi.waitFor(() =>
+      expect(FakeWebSocket.instances.at(-1)?.url).toMatch(/^wss:\/\/browser\.nomixhq\.com\//),
+    );
+    expect(fixture.local.serviceOrigin).toBe(SCP_ORIGIN);
   });
 
   it("settles old-epoch closures before registering a new Chrome epoch", async () => {
@@ -1503,7 +1603,7 @@ describe("ProfileClient startup cleanup", () => {
     expect(client.sessions.closureOutbox()).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(client.currentStatus()).toBe("error");
-    await expect(client.pairingCredential()).resolves.toBeUndefined();
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBeUndefined();
   });
 
   it("resumes a crash-fenced identity replacement only after local ownership closes", async () => {
@@ -1519,6 +1619,7 @@ describe("ProfileClient startup cleanup", () => {
     };
     const replacement: ProfileConfig = {
       ...CONFIG,
+      serviceOrigin: SCP_ORIGIN,
       deviceId: "00000000-0000-4000-8000-000000000002",
       deviceCredential: "fresh-credential",
     };
@@ -1544,7 +1645,7 @@ describe("ProfileClient startup cleanup", () => {
       async (_input: RequestInfo | URL, _init?: RequestInit) => ticketResponse(),
     );
     vi.stubGlobal("fetch", fetchMock);
-    const client = new ProfileClient();
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
 
     await client.start();
     expect(fetchMock).not.toHaveBeenCalled();
@@ -1556,6 +1657,7 @@ describe("ProfileClient startup cleanup", () => {
     expect(client.sessions.assignments()).toEqual([]);
     expect(client.sessions.ownedWindows()).toEqual([]);
     expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://browser.nomixhq.com/v1/device/connect-ticket");
     expect(fetchMock.mock.calls[0]?.[1]?.headers).toEqual({
       authorization: "Bearer fresh-credential",
       "content-type": "application/json",
@@ -1672,7 +1774,7 @@ describe("ProfileClient startup cleanup", () => {
       windowId: 3,
     };
     const fixture = installBrowser({
-      local: persistedConfig(CONFIG),
+      local: persistedConfig({ ...CONFIG, serviceOrigin: UNDERSTUDY_ORIGIN }),
       session: {
         "understudy:browserEpoch": EPOCH,
         "understudy:assignments": [assignment],
@@ -1683,18 +1785,18 @@ describe("ProfileClient startup cleanup", () => {
       ticketResponse(),
     );
     vi.stubGlobal("fetch", fetchMock);
-    const client = new ProfileClient();
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
     await client.start();
 
     fixture.removeWindow.mockResolvedValue(undefined);
     const replacement: ProfileConfig = {
       ...CONFIG,
-      serviceOrigin: "https://new.example",
+      serviceOrigin: SCP_ORIGIN,
       deviceCredential: "new-credential",
     };
     await client.configure(replacement);
 
-    expect(fixture.local.serviceOrigin).toBe(CONFIG.serviceOrigin);
+    expect(fixture.local.serviceOrigin).toBe(UNDERSTUDY_ORIGIN);
     expect(fixture.local.unattendedEnabled).toBe(false);
     expect(fixture.local["understudy:stagedProfile"]).toEqual(replacement);
     expect(FakeWebSocket.instances).toHaveLength(2);
@@ -1740,9 +1842,9 @@ describe("ProfileClient startup cleanup", () => {
     ).toEqual([]);
 
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "https://old.example/v1/device/connect-ticket",
-      "https://old.example/v1/device/connect-ticket",
-      "https://new.example/v1/device/connect-ticket",
+      "https://understudy.proofof.tech/v1/device/connect-ticket",
+      "https://understudy.proofof.tech/v1/device/connect-ticket",
+      "https://browser.nomixhq.com/v1/device/connect-ticket",
     ]);
     expect(fixture.local.serviceOrigin).toBe(replacement.serviceOrigin);
     expect(fixture.local.unattendedEnabled).toBe(true);

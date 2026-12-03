@@ -299,6 +299,10 @@ textarea:disabled {
   margin-top: 2px;
 }
 
+.pairing-confirmation {
+  margin-bottom: 12px;
+}
+
 .dashboard-link {
   font-size: 9px;
   font-weight: 800;

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 interface DeploymentTargets {
-  production: { origin: string };
+  production: { origin: string; additionalServiceOrigins: string[] };
   staging: { origin: string; extensionPublicKey: string };
 }
 
@@ -11,6 +11,10 @@ const deploymentTargets = JSON.parse(
   readFileSync(new URL('../../deployment-targets.json', import.meta.url), 'utf8'),
 ) as DeploymentTargets;
 const PRODUCTION_ORIGIN = deploymentTargets.production.origin;
+const STORE_SERVICE_ORIGINS = [
+  PRODUCTION_ORIGIN,
+  ...deploymentTargets.production.additionalServiceOrigins,
+];
 const STAGING_ORIGIN = deploymentTargets.staging.origin;
 const STAGING_PUBLIC_KEY = deploymentTargets.staging.extensionPublicKey;
 
@@ -29,6 +33,8 @@ export default defineConfig({
   manifest: ({ mode }) => {
     const staging = mode === 'staging';
     const serviceOrigin = staging ? STAGING_ORIGIN : PRODUCTION_ORIGIN;
+    const serviceMatches = (mode === 'store' ? STORE_SERVICE_ORIGINS : [serviceOrigin])
+      .map((origin) => `${origin}/*`);
     return {
       name:
         mode === 'store'
@@ -40,12 +46,9 @@ export default defineConfig({
         'BETA: Pair Chrome with Understudy so your authorized AI client can operate tabs on sites you allow.',
       minimum_chrome_version: '125',
       permissions: ['debugger', 'storage', 'alarms'],
-      host_permissions:
-        mode === 'store'
-          ? [`${PRODUCTION_ORIGIN}/*`]
-          : ['<all_urls>'],
+      host_permissions: mode === 'store' ? serviceMatches : ['<all_urls>'],
       externally_connectable: {
-        matches: [`${serviceOrigin}/*`],
+        matches: serviceMatches,
       },
       ...(staging ? { key: STAGING_PUBLIC_KEY } : {}),
       icons: {

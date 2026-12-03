@@ -52,8 +52,8 @@ for (const button of document.querySelectorAll("[data-copy]")) {
   });
 }
 const countdown = document.querySelector("[data-expires]");
+const expiresAt = Number(countdown?.getAttribute("data-expires"));
 if (countdown) {
-  const expiresAt = Number(countdown.getAttribute("data-expires"));
   const tick = () => {
     const left = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
     countdown.textContent = left > 0
@@ -69,15 +69,46 @@ if (pairing) {
   const extensionId = pairing.getAttribute("data-extension-id");
   const status = document.getElementById("pairing-status");
   pairing.removeAttribute("data-offer");
-  if (offer && extensionId && globalThis.chrome?.runtime?.sendMessage) {
+  if (offer && extensionId && status && globalThis.chrome?.runtime?.sendMessage) {
+    const failure = "The extension did not accept the offer. Confirm it is installed, then generate a new offer.";
+    const showReply = (reply, confirmationId) => {
+      if (chrome.runtime.lastError) {
+        status.textContent = failure;
+        return;
+      }
+      if (reply?.status === "confirmation_pending" || reply?.status === "pairing") {
+        const id = confirmationId ?? reply.confirmationId;
+        if (typeof id !== "string") {
+          status.textContent = failure;
+          return;
+        }
+        status.textContent = reply.status === "confirmation_pending"
+          ? "Open the Understudy side panel to confirm pairing."
+          : "Pairing this browser…";
+        setTimeout(() => chrome.runtime.sendMessage(
+          extensionId,
+          { type: "understudy_pair_status", confirmationId: id },
+          (next) => showReply(next, id),
+        ), 1_000);
+        return;
+      }
+      status.textContent = reply?.ok !== true
+        ? failure
+        : reply.status === "closing_previous_sessions"
+          ? "Pairing saved. The previous service’s sessions are closing."
+          : "This browser is paired. You can close this page.";
+    };
+    // Store builds with the two-field offer schema accept this first message.
+    const message = { type: "understudy_pair_offer", offer };
     chrome.runtime.sendMessage(
       extensionId,
-      { type: "understudy_pair_offer", offer },
+      message,
       (reply) => {
-        if (!status) return;
-        status.textContent = chrome.runtime.lastError || reply?.ok !== true
-          ? "The extension did not accept the offer. Confirm it is installed, then generate a new offer."
-          : "This browser is paired. You can close this page.";
+        if (reply?.status === "expiry_required") {
+          chrome.runtime.sendMessage(extensionId, { ...message, expiresAt }, showReply);
+        } else {
+          showReply(reply);
+        }
       },
     );
   } else if (status) {
