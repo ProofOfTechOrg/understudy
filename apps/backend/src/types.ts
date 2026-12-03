@@ -177,7 +177,7 @@ export type V2DispatchOutcome =
   | { kind: "busy"; commandId: string }
   | { kind: "not_connected"; commandId: string }
   | { kind: "legacy_snapshot_required"; commandId: string }
-  | { kind: "unsupported"; commandId: string }
+  | { kind: "unsupported"; commandId: string; capability?: "page-request-v1" }
   | { kind: "terminal_session"; commandId: string };
 
 export interface CommandStatusRecord {

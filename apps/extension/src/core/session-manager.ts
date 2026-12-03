@@ -1,4 +1,11 @@
-import type { AssignmentInventory, OwnedWindow, TabInfo } from "@understudy/protocol";
+import {
+  PageRequestWritePolicySchema,
+  resolvePageRequestUrl,
+  type AssignmentInventory,
+  type OwnedWindow,
+  type PageRequestWritePolicy,
+  type TabInfo,
+} from "@understudy/protocol";
 import type { Browser } from "wxt/browser";
 import { controlledTabInfo } from "../tabs";
 import {
@@ -25,6 +32,7 @@ export interface ProvisionInput {
   leaseEpoch: number;
   browserEpoch: string;
   allowedOrigins: string[];
+  pageRequestWrites?: PageRequestWritePolicy;
   policyVersion: number;
   sessionTicket: string;
 }
@@ -155,6 +163,7 @@ export class SessionManager implements RuntimeHost {
         leaseEpoch: input.leaseEpoch,
         browserEpoch: input.browserEpoch,
         allowedOrigins: [...input.allowedOrigins],
+        ...(input.pageRequestWrites === undefined ? {} : { pageRequestWrites: input.pageRequestWrites }),
         policyVersion: input.policyVersion,
         tabId: tab.id,
         windowId: createdWindow.id,
@@ -398,10 +407,7 @@ export class SessionManager implements RuntimeHost {
   }
 
   assignments(): ManagedAssignment[] {
-    return [...this.byLease.values()].map((runtime) => ({
-      ...runtime.assignment,
-      allowedOrigins: [...runtime.assignment.allowedOrigins],
-    }));
+    return [...this.byLease.values()].map((runtime) => cloneAssignment(runtime.assignment));
   }
 
   inventory(): AssignmentInventory[] {
@@ -554,7 +560,8 @@ export class SessionManager implements RuntimeHost {
           existing.assignment.browserEpoch !== input.browserEpoch ||
           existing.assignment.policyVersion !== input.policyVersion ||
           existing.assignment.cleanupIntent !== undefined ||
-          !sameOrigins(existing.assignment.allowedOrigins, input.allowedOrigins)
+          !sameOrigins(existing.assignment.allowedOrigins, input.allowedOrigins) ||
+          !samePageRequestWrites(existing.assignment.pageRequestWrites, input.pageRequestWrites)
         ) {
           throw new Error("lease assignment conflict");
         }
@@ -927,13 +934,17 @@ function emptyManagerState(): PersistedManagerState {
 function parseManagedAssignments(values: unknown[]): ManagedAssignment[] {
   return values.flatMap((value) => {
     if (!isAssignmentShape(value)) return [];
-    const { sensitive, ...item } = value as Omit<ManagedAssignment, "policyVersion"> & {
+    const { sensitive, pageRequestWrites, ...item } = value as Omit<ManagedAssignment, "policyVersion"> & {
       policyVersion?: unknown;
       sensitive?: true;
     };
+    const writePolicy = PageRequestWritePolicySchema.safeParse(pageRequestWrites);
     // A stored assignment from an earlier development build can flag a window with payment card input.
     return [{
       ...item,
+      ...(writePolicy.success && writePolicy.data.every((rule) => item.allowedOrigins.includes(rule.origin))
+        ? { pageRequestWrites: writePolicy.data }
+        : {}),
       ...(sensitive === true && item.cleanupIntent !== "discard"
         ? { cleanupIntent: "release" as const }
         : {}),
@@ -1039,10 +1050,26 @@ function sameOrigins(left: readonly string[], right: readonly string[]): boolean
   return left.length === right.length && left.every((origin, index) => origin === right[index]);
 }
 
+function samePageRequestWrites(left: PageRequestWritePolicy = [], right: PageRequestWritePolicy = []): boolean {
+  return left.length === right.length && left.every((rule, index) => {
+    const other = right[index];
+    const options = { canonicalQuery: true };
+    const url = resolvePageRequestUrl(rule.origin, rule.path, rule.query, options);
+    return other !== undefined && rule.method === other.method &&
+      url !== null && url.href === resolvePageRequestUrl(other.origin, other.path, other.query, options)?.href;
+  });
+}
+
 function cloneAssignment(assignment: ManagedAssignment): ManagedAssignment {
   return {
     ...assignment,
     allowedOrigins: [...assignment.allowedOrigins],
+    ...(assignment.pageRequestWrites === undefined ? {} : {
+      pageRequestWrites: assignment.pageRequestWrites.map((rule) => ({
+        ...rule,
+        ...(rule.query === undefined ? {} : { query: { ...rule.query } }),
+      })),
+    }),
   };
 }
 

@@ -21,6 +21,7 @@ import {
   callBrowserWrite,
   callConnector,
   createBrowserConnectors,
+  pollUnderstudyCommand,
   UnderstudyCommandNotStartedError,
   UnderstudyCommandOutcomeUnknownError,
   UnderstudyCommandPendingError,
@@ -106,6 +107,30 @@ describe("grant gate (fail closed)", () => {
 });
 
 describe("act", () => {
+  it("requires approval for a page request write and replays its HTTP receipt without JSON", async () => {
+    // #given
+    const fetchSpy = vi.fn().mockResolvedValue(eventResponse({
+      type: "page_request_result", commandId: "reply", status: 201, body: { records: [1] },
+    }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const { act } = createBrowserConnectors(ENV, stores());
+    const input: ActInput = { sessionId: "s-1", action: {
+      type: "page_request", path: "/orders", method: "POST", origin: "https://shop.example",
+    } };
+
+    // #when
+    await expect(callBrowserWrite(act, input, undefined, "write")).rejects.toThrowError(ConnectorPolicyError);
+    const grant = grantFor(BROWSER_ACT_CONNECTOR);
+    const output = await callBrowserWrite(act, input, grant, "write");
+    const replay = await callBrowserWrite(act, input, grant, "write");
+
+    // #then
+    const receipt = { ok: true, pageResponse: { status: 201, bodyUnavailable: true } };
+    expect(output).toEqual(receipt);
+    expect(replay).toEqual(receipt);
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
   it("executes with the grant: bearer auth, /v1 route, protocol command; replays on the same key", async () => {
     const fetchSpy = vi.fn().mockResolvedValue(
       eventResponse({ type: "action_result", commandId: "c1", ok: true, url: "https://portal.example/" }),
@@ -131,6 +156,50 @@ describe("act", () => {
     });
     const commandId = (body as { command: { commandId: string } }).command.commandId;
     expect(commandId).toMatch(/^ik_[0-9a-f]{64}$/);
+  });
+
+  it("requires the act approval grant for a credentialed page request GET", async () => {
+    // #given
+    const fetchSpy = vi.fn().mockResolvedValue(eventResponse({
+      type: "page_request_result", commandId: "reply", status: 200, body: { records: [1] },
+    }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const { act, observe } = createBrowserConnectors(ENV, stores());
+    const action = { type: "page_request", path: "/orders", method: "GET" } as const;
+    const input: ActInput = { sessionId: "s-1", action };
+
+    // #when
+    await expect(callConnector(observe, {
+      sessionId: "s-1", read: action as unknown as ObserveInput["read"],
+    }, undefined)).rejects.toThrow(/input validation failed/);
+    await expect(callBrowserWrite(act, input, undefined, "get")).rejects.toThrowError(ConnectorPolicyError);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const output = await callBrowserWrite<ActInput, ActOutput>(act, input, grantFor(BROWSER_ACT_CONNECTOR), "get");
+
+    // #then
+    const commandId = output.pageResponse?.commandId;
+    expect(commandId).toMatch(/^ik_[0-9a-f]{64}$/);
+    expect(output).toEqual({ ok: true, pageResponse: { status: 200, bodyUnavailable: true, commandId } });
+    expect(sentRequest(fetchSpy).body).toMatchObject({ command: { ...action, commandId } });
+  });
+
+  it("retrieves approved GET JSON through the command receipt", async () => {
+    // #given
+    const commandId = "ik_get";
+    const event = { type: "page_request_result", commandId, status: 200, body: { records: [1] } };
+    const fetchSpy = vi.fn().mockResolvedValue(eventResponse({
+      commandId, event, safeToRetry: false, status: "completed",
+    }));
+
+    // #when
+    const result = await pollUnderstudyCommand({ fetch: fetchSpy }, ENV, "s-1", commandId);
+
+    // #then
+    expect(result.event).toEqual(event);
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(
+      "https://understudy.example.com/v1/sessions/s-1/commands/ik_get",
+      expect.objectContaining({ method: "GET" }),
+    );
   });
 
   it("dry-run needs no grant, sends dryRun:true, and marks the output simulated", async () => {
@@ -519,7 +588,13 @@ describe("write-classification sync with @understudy/protocol", () => {
 
   it("act's runtime schema gates the same set the types promise", () => {
     // #given the literal action types the act schema actually accepts
-    const gated = new Set(actInput.shape.action.options.map((option) => option.shape.type.value));
+    const gated = new Set(
+      actInput.shape.action.options.flatMap((option) =>
+        "shape" in option
+          ? [option.shape.type.value]
+          : option.options.map((member) => member.shape.type.value),
+      ),
+    );
 
     const expected = new Set<string>(WRITE_COMMAND_TYPES);
     expect(gated).toEqual(expected);

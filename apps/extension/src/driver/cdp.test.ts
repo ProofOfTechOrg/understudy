@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { PAGE_REQUEST_BODY_MAX_BYTES, type PageRequestWritePolicy } from "@understudy/protocol";
 import type { Protocol } from "devtools-protocol";
 import { CdpSession } from "./cdp";
+import { normalizePageString } from "./semantic/normalize";
 import type { RefRecord } from "./semantic/types";
 
 const TEST_SCOPE = "test";
@@ -80,6 +82,12 @@ function liveRefResponse(method: string, params?: { backendNodeId?: number }): u
       },
     };
   }
+  if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+  if (method === "DOM.resolveNode" || method === "Runtime.evaluate") {
+    const object = { objectId: "focused-node" };
+    return { object, result: object };
+  }
+  if (method === "Runtime.callFunctionOn") return { result: { value: { target: "allowed" } } };
   return {};
 }
 
@@ -284,6 +292,208 @@ describe("CdpSession.resolveRefCheck", () => {
 });
 
 describe("CdpSession keyboard dispatch", () => {
+  it.each([
+    "Pay now", "Confirm order", "تأكيد الطلب", "الدفع عند الاستلام",
+    "Pay AED 250", "Pay USD 20", "Pay ١٠٠", "Pay ۱۰۰", "Confirm & Pay", "Order now",
+    "Confirm purchase", "Complete payment", "Submit payment", "Make payment", "الدفع عند التوصيل",
+    "تاكيد الطلب", "اطلب الآن", "إرسال الطلب", "تأكيد الدفع", "Pla\u200bce \u202eorder\u202c",
+  ])(
+    "refuses a click on the order control %s before input dispatch",
+    async (name) => {
+      // #given
+      const sendCommand = stubActionBrowser();
+      sendCommand.mockImplementation((_target, method: string, params) => {
+        const response = liveRefResponse(method, params);
+        if (method === "Accessibility.getPartialAXTree") {
+          const tree = response as Protocol.Accessibility.GetPartialAXTreeResponse;
+          tree.nodes[0]!.role = { type: "role", value: "button" };
+          tree.nodes[0]!.name = { type: "computedString", value: name };
+        }
+        return Promise.resolve(response);
+      });
+      const session = await CdpSession.create(7, TEST_SCOPE);
+      seedTestRefs(session, [[testRef(0, 1), 42]], {
+        role: "button",
+        name: normalizePageString(name),
+      });
+
+      // #when
+      const result = await session.click("order", testRef(0, 1));
+
+      // #then
+      expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+      expect(sendCommand.mock.calls.some((call) => String(call[1]).startsWith("Input.")))
+        .toBe(false);
+    },
+  );
+
+  it.each(["generic", "checkbox"])("refuses a captured %s click action labelled Place order", async (role) => {
+    // #given
+    const sendCommand = stubActionBrowser();
+    sendCommand.mockImplementation((_target, method: string, params) => {
+      const response = liveRefResponse(method, params);
+      if (method === "Accessibility.getPartialAXTree") {
+        const { nodes } = response as Protocol.Accessibility.GetPartialAXTreeResponse;
+        nodes[0]!.role = { type: "role", value: role };
+        nodes[0]!.name = { type: "computedString", value: "Place order" };
+      }
+      return Promise.resolve(response);
+    });
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    seedTestRefs(session, [[testRef(0, 1), 42]], { role, name: "Place order" });
+
+    // #when
+    const result = await session.click("custom-order", testRef(0, 1));
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+    expect(sendCommand.mock.calls.some((call) => call[1] === "Input.dispatchMouseEvent")).toBe(false);
+  });
+
+  it.each(["4", "Tab", "Backspace", "ArrowLeft"])("refuses %s on a card field before focus", async (keys) => {
+    // #given
+    const sendCommand = stubActionBrowser();
+    sendCommand.mockImplementation((_target, method: string, params) => {
+      const response = liveRefResponse(method, params);
+      if (method === "DOM.describeNode") {
+        const { node } = response as Protocol.DOM.DescribeNodeResponse;
+        node.attributes = ["type", "text", "autocomplete", "cc-exp"];
+      }
+      return Promise.resolve(response);
+    });
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    seedTestRefs(session, [[testRef(0, 1), 42]]);
+
+    // #when
+    const result = await session.key("card-key", keys, testRef(0, 1));
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+    expect(sendCommand.mock.calls.some((call) => call[1] === "DOM.focus" || call[1] === "Input.dispatchKeyEvent")).toBe(false);
+  });
+
+  it.each(["Alt+p", "Ctrl+Enter", "Meta+a", "Shift+Space"])("refuses the %s chord before dispatch", async (keys) => {
+    // #given
+    const sendCommand = stubActionBrowser();
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    session.mainFrameId = "frame-1";
+
+    // #when
+    const result = await session.key("chord", keys);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "unsupported" });
+    expect(sendCommand.mock.calls.some((call) => call[1] === "Input.dispatchKeyEvent")).toBe(false);
+  });
+
+  it("dispatches Shift+Tab on a non-payment target", async () => {
+    // #given
+    const sendCommand = stubActionBrowser();
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    session.mainFrameId = "frame-1";
+
+    // #when
+    const result = await session.key("reverse-focus", "Shift+Tab");
+
+    // #then
+    expect(result).toMatchObject({ ok: true });
+    expect(sendCommand.mock.calls).toContainEqual([
+      { tabId: 7 }, "Input.dispatchKeyEvent", expect.objectContaining({ type: "rawKeyDown", key: "Tab", modifiers: 8 }),
+    ]);
+  });
+
+  it.each(["Enter", "Space"])("reports a missing focused target for %s", async (keys) => {
+    // #given
+    const sendCommand = stubActionBrowser();
+    sendCommand.mockImplementation(async (_target, method: string) =>
+      method === "Runtime.evaluate" ? { result: { value: null } } : liveRefResponse(method));
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    session.mainFrameId = "frame-1";
+
+    // #when
+    const result = await session.key("no-focus", keys);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "target_changed" });
+    expect(sendCommand.mock.calls.some((call) => call[1] === "Input.dispatchKeyEvent")).toBe(false);
+  });
+
+  it.each(["cc-number", "billing cc-exp-month", "cc-csc"])(
+    "refuses typing into %s before focusing the field",
+    async (autocomplete) => {
+      // #given
+      const sendCommand = stubActionBrowser();
+      sendCommand.mockImplementation((_target, method: string, params) => {
+        const response = liveRefResponse(method, params);
+        if (method === "DOM.describeNode") {
+          const { node } = response as Protocol.DOM.DescribeNodeResponse;
+          node.attributes = ["type", "text", "autocomplete", autocomplete];
+        }
+        return Promise.resolve(response);
+      });
+      const session = await CdpSession.create(7, TEST_SCOPE);
+      seedTestRefs(session, [[testRef(0, 1), 42]]);
+
+      // #when
+      const result = await session.type("card", testRef(0, 1), "synthetic input");
+
+      // #then
+      expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+      expect(sendCommand.mock.calls.some((call) => call[1] === "DOM.focus" || call[1] === "Input.insertText"))
+        .toBe(false);
+    },
+  );
+
+  it.each(["Enter", "NumpadEnter", "Space", " "])(
+    "refuses %j on the focused order-placement control without a ref",
+    async (keys) => {
+      // #given
+      const sendCommand = stubActionBrowser();
+      sendCommand.mockImplementation((_target, method: string, params) => {
+        const response = liveRefResponse(method, params);
+        if (method === "Accessibility.getPartialAXTree") {
+          const tree = response as Protocol.Accessibility.GetPartialAXTreeResponse;
+          tree.nodes[0]!.role = { type: "role", value: "button" };
+          tree.nodes[0]!.name = { type: "computedString", value: "Place order" };
+        }
+        return Promise.resolve(response);
+      });
+      const session = await CdpSession.create(7, TEST_SCOPE);
+      session.mainFrameId = "frame-1";
+
+      // #when
+      const result = await session.key("focused-order", keys);
+
+      // #then
+      expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+      expect(sendCommand.mock.calls.some((call) => call[1] === "Input.dispatchKeyEvent")).toBe(false);
+    },
+  );
+
+  it.each(["type", "key"] as const)("refuses %s in a payment-provider iframe before focus", async (action) => {
+    // #given
+    const sendCommand = stubActionBrowser();
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    seedTestRefs(session, [[testRef(0, 1), 42]]);
+    session.frameSessions.set("frame-1", {
+      targetId: "frame-1",
+      frameId: "frame-1",
+      targetType: "iframe",
+      ready: true,
+      url: "https://js.stripe.com/embedded/field",
+    });
+
+    // #when
+    const result = action === "type"
+      ? await session.type("provider", testRef(0, 1), "synthetic input")
+      : await session.key("provider", "Tab", testRef(0, 1));
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "payment_refused" });
+    expect(sendCommand.mock.calls.some((call) => call[1] === "DOM.focus" || String(call[1]).startsWith("Input.")))
+      .toBe(false);
+  });
+
   it("submits typed text with Enter's carriage-return key event", async () => {
     const sendCommand = stubActionBrowser();
     const session = await CdpSession.create(7, TEST_SCOPE);
@@ -720,6 +930,8 @@ describe("CdpSession snapshot target identity", () => {
         });
       }
       if (method === "Accessibility.getFullAXTree") return Promise.resolve({ nodes: [] });
+      if (method === "Page.createIsolatedWorld") return Promise.resolve({ executionContextId: 1 });
+      if (method === "Runtime.evaluate") return Promise.resolve({ result: { value: "clear" } });
       return Promise.resolve({});
     });
     stubSnapshotBrowser(sendCommand);
@@ -738,6 +950,8 @@ describe("CdpSession snapshot target identity", () => {
       "Page.getFrameTree",
       "Accessibility.getFullAXTree",
       "Page.getFrameTree",
+      "Page.createIsolatedWorld",
+      "Runtime.evaluate",
     ]);
   });
 
@@ -1242,6 +1456,209 @@ describe("CdpSession unattended containment", () => {
   });
 });
 
+describe("CdpSession page_request", () => {
+  const origin = "https://shop.example";
+  const request = { type: "page_request", commandId: "request", path: "/orders" } as const;
+  const write = { ...request, origin, method: "POST" } as const;
+
+  async function requestSession({
+    allowedOrigins = [origin],
+    writes = [],
+    liveOrigin = origin,
+    fetchPage = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ orders: [] })),
+  }: {
+    allowedOrigins?: string[];
+    writes?: PageRequestWritePolicy;
+    liveOrigin?: string;
+    fetchPage?: ReturnType<typeof vi.fn<(url: string, init: RequestInit) => Promise<Response>>>;
+  } = {}) {
+    const sendCommand = stubActionBrowser();
+    sendCommand.mockImplementation(async (_target, method: string, params: unknown) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "frame-1", loaderId: "loader", url: `${origin}/checkout` } } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        const call = params as { functionDeclaration: string; arguments: [{ value: unknown }] };
+        const run = new Function("fetch", "self", "location", `return (${call.functionDeclaration});`)(
+          fetchPage,
+          { origin: liveOrigin },
+          { origin: liveOrigin },
+        ) as (data: unknown) => Promise<unknown>;
+        return { result: { value: await run(call.arguments[0].value) } };
+      }
+      return liveRefResponse(method);
+    });
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    await session.enableUnattendedContainment(allowedOrigins, writes);
+    return { session, fetchPage };
+  }
+
+  it("uses one credentialed same-origin GET with a data-only query and returns JSON", async () => {
+    // #given
+    const { session, fetchPage } = await requestSession();
+
+    // #when
+    const result = await session.pageRequest({ ...request, query: { search: 'a&b="c"', page: "2" } });
+
+    // #then
+    expect(result).toEqual({ type: "page_request_result", commandId: "request", status: 200, body: { orders: [] } });
+    expect(fetchPage.mock.calls).toEqual([[
+      `${origin}/orders?search=a%26b%3D%22c%22&page=2`,
+      expect.objectContaining({ method: "GET", mode: "same-origin", credentials: "same-origin", redirect: "manual" }),
+    ]]);
+  });
+
+  it.each(["https://other.example/orders", "//other.example/orders", "/\\other.example/orders"])(
+    "refuses a cross-origin target %s even when both origins are allowed",
+    async (path) => {
+      // #given
+      const { session, fetchPage } = await requestSession({ allowedOrigins: [origin, "https://other.example"] });
+
+      // #when
+      const result = await session.pageRequest({ ...request, path });
+
+      // #then
+      expect(result).toMatchObject({ ok: false, reason: "navigation_blocked" });
+      expect(fetchPage).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses requests from a page outside the session origins", async () => {
+    // #given
+    const { session, fetchPage } = await requestSession({ allowedOrigins: ["https://other.example"] });
+
+    // #when
+    const result = await session.pageRequest(request);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(fetchPage).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the live document origin before fetch", async () => {
+    // #given
+    const { session, fetchPage } = await requestSession({ liveOrigin: "https://other.example" });
+
+    // #when
+    const result = await session.pageRequest(request);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(fetchPage).not.toHaveBeenCalled();
+  });
+
+  it("enforces the write policy by exact method and endpoint before fetch", async () => {
+    // #given
+    const { session, fetchPage } = await requestSession({ writes: [{ origin, path: "/orders", method: "POST" }] });
+
+    // #when
+    const deniedMethod = await session.pageRequest({ ...write, method: "DELETE" });
+    const deniedPath = await session.pageRequest({ ...write, path: "/orders/other" });
+    const deniedQuery = await session.pageRequest({ ...write, query: { action: "submit" } });
+    const permitted = await session.pageRequest({ ...write, body: { operation: "example" } });
+
+    // #then
+    expect(deniedMethod).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(deniedPath).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(deniedQuery).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(permitted).toMatchObject({ type: "page_request_result", status: 200 });
+    expect(fetchPage.mock.calls).toEqual([[
+      `${origin}/orders`,
+      expect.objectContaining({ method: "POST", body: '{"operation":"example"}' }),
+    ]]);
+  });
+
+  it("requires the write rule's exact query and the granted origin", async () => {
+    // #given
+    const otherOrigin = "https://other.example";
+    const { session, fetchPage } = await requestSession({
+      allowedOrigins: [origin, otherOrigin],
+      writes: [{ origin, path: "/orders", method: "POST", query: { shop: "1", view: "full" } }],
+    });
+
+    // #when
+    const noQuery = await session.pageRequest(write);
+    const extraQuery = await session.pageRequest({ ...write, query: { shop: "1", view: "full", next: "yes" } });
+    const moved = await session.pageRequest({ ...write, origin: otherOrigin, query: { shop: "1", view: "full" } });
+    const allowed = await session.pageRequest({ ...write, query: { view: "full", shop: "1" } });
+
+    // #then
+    expect([noQuery, extraQuery, moved]).toEqual(Array(3).fill(
+      expect.objectContaining({ ok: false, reason: "navigation_blocked" }),
+    ));
+    expect(allowed).toMatchObject({ type: "page_request_result", status: 200 });
+    expect(fetchPage.mock.calls).toEqual([[
+      `${origin}/orders?shop=1&view=full`, expect.objectContaining({ method: "POST" }),
+    ]]);
+  });
+
+  it.each([
+    ["a redirect", () => Response.redirect("https://other.example/orders")],
+    ["an empty 201", () => new Response(null, { status: 201, headers: { "content-type": "application/json" } })],
+    ["an empty 204", () => new Response(null, { status: 204 })],
+    ["non-JSON", () => new Response("ok")],
+    ["invalid JSON", () => new Response("{", { headers: { "content-type": "application/json" } })],
+    ["an oversized response", () => Response.json({ orders: "é".repeat(PAGE_REQUEST_BODY_MAX_BYTES / 2) })],
+    ["a network failure", () => { throw new TypeError("network error"); }],
+    ["an abort", () => { throw new DOMException("aborted", "AbortError"); }],
+  ] as const)("reports an unknown write outcome after %s", async (_description, reply) => {
+    // #given
+    const fetchPage = vi.fn(async (_url: string, _init: RequestInit) => reply());
+    const { session } = await requestSession({ fetchPage, writes: [{ origin, path: "/orders", method: "POST" }] });
+
+    // #when
+    const result = await session.pageRequest(write);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "outcome_unknown" });
+    expect(fetchPage).toHaveBeenCalledOnce();
+  });
+
+  it("reports an unknown write outcome when the deadline elapses after fetch starts", async () => {
+    // #given
+    vi.useFakeTimers();
+    const fetchPage = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+    }));
+    const { session } = await requestSession({ fetchPage, writes: [{ origin, path: "/orders", method: "POST" }] });
+
+    // #when
+    const result = session.pageRequest(write, Date.now() + 50);
+    await vi.advanceTimersByTimeAsync(50);
+
+    // #then
+    await expect(result).resolves.toMatchObject({ ok: false, reason: "outcome_unknown" });
+    expect(fetchPage).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a redirect response without issuing another fetch", async () => {
+    // #given
+    const fetchPage = vi.fn(async (_url: string, _init: RequestInit) => Response.redirect("https://other.example/orders"));
+    const { session } = await requestSession({ fetchPage });
+
+    // #when
+    const result = await session.pageRequest(request);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "navigation_blocked" });
+    expect(fetchPage).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a streamed JSON body larger than the result limit", async () => {
+    // #given
+    const fetchPage = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json({ orders: "é".repeat(PAGE_REQUEST_BODY_MAX_BYTES / 2) }),
+    );
+    const { session } = await requestSession({ fetchPage });
+
+    // #when
+    const result = await session.pageRequest(request);
+
+    // #then
+    expect(result).toMatchObject({ ok: false, reason: "result_too_large" });
+  });
+});
+
 describe("CdpSession OOPIF routing", () => {
   it("initializes nested iframe sessions and routes ref validation and actions through them", async () => {
     const sendCommand = vi.fn(
@@ -1268,7 +1685,7 @@ describe("CdpSession OOPIF routing", () => {
                 nodeId: "live-button",
                 ignored: false,
                 role: { type: "role", value: "button" },
-                name: { type: "computedString", value: "Pay" },
+                name: { type: "computedString", value: "Buy now" },
                 backendDOMNodeId: params?.backendNodeId,
                 properties: [
                   {
@@ -1297,7 +1714,10 @@ describe("CdpSession OOPIF routing", () => {
         if (method === "DOM.getBoxModel") {
           return { model: { content: [0, 0, 10, 0, 10, 10, 0, 10] } };
         }
-        return {};
+        if (method === "DOM.getNodeForLocation") {
+          return { frameId: "child-frame", backendNodeId: 42 };
+        }
+        return liveRefResponse(method, params);
       },
     );
     vi.stubGlobal("browser", {
@@ -1331,7 +1751,7 @@ describe("CdpSession OOPIF routing", () => {
             actions: new Set(["click", "inspect"]),
             fingerprint: {
               role: "button",
-              name: "Pay",
+              name: "Buy now",
               tagName: "button",
               domMetadataKnown: true,
               hidden: false,
@@ -1356,7 +1776,11 @@ describe("CdpSession OOPIF routing", () => {
           [
             "Accessibility.getPartialAXTree",
             "DOM.describeNode",
+            "Page.createIsolatedWorld",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
             "DOM.getBoxModel",
+            "DOM.getNodeForLocation",
             "Input.dispatchMouseEvent",
           ].includes(call[1] as string),
         )

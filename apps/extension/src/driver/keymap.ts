@@ -56,7 +56,9 @@ interface NamedKey {
 
 const NAMED_KEYS: Record<string, NamedKey> = {
   enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
+  numpadenter: { key: "Enter", code: "NumpadEnter", windowsVirtualKeyCode: 13, text: "\r" },
   return: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
+  space: { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " },
   tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
   escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
   esc: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
@@ -76,7 +78,7 @@ const NAMED_KEYS: Record<string, NamedKey> = {
 };
 
 export function parseKeys(spec: string): ParsedKey {
-  const tokens = spec.split("+").map((token) => token.trim());
+  const tokens = (spec === " " ? "Space" : spec).split("+").map((token) => token.trim());
   const keyToken = tokens.pop();
   if (keyToken === undefined || keyToken === "") {
     throw new Error(`Invalid key spec: "${spec}"`);

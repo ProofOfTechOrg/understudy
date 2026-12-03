@@ -5,6 +5,7 @@ import {
   safeParseSessionServerFrame,
   type Command,
   type Event,
+  type PageRequestWritePolicy,
   type SessionServerFrame,
   type TabInfo,
 } from "@understudy/protocol";
@@ -24,6 +25,7 @@ export interface RuntimeAssignment {
   leaseEpoch: number;
   browserEpoch: string;
   allowedOrigins: string[];
+  pageRequestWrites?: PageRequestWritePolicy;
   policyVersion: number;
   tabId: number;
   windowId: number;
@@ -50,6 +52,7 @@ export class SessionRuntime {
   private cdp: CdpSession | null = null;
   private accepting: boolean;
   private writesBlocked = false;
+  private writeInFlight = false;
   private closing = false;
   private windowClosure: Promise<boolean> | null = null;
 
@@ -97,7 +100,7 @@ export class SessionRuntime {
     await cdp.attach();
     try {
       await cdp.enableDomains();
-      await cdp.enableUnattendedContainment(this.assignment.allowedOrigins);
+      await cdp.enableUnattendedContainment(this.assignment.allowedOrigins, this.assignment.pageRequestWrites);
     } catch (error) {
       await cdp.detach().catch(() => {});
       throw error;
@@ -108,7 +111,7 @@ export class SessionRuntime {
   async reconcileSameEpoch(): Promise<void> {
     const cdp = await CdpSession.create(this.tabId, this.sessionId);
     await cdp.reconcile();
-    await cdp.enableUnattendedContainment(this.assignment.allowedOrigins);
+    await cdp.enableUnattendedContainment(this.assignment.allowedOrigins, this.assignment.pageRequestWrites);
     this.cdp = cdp;
   }
 
@@ -347,6 +350,7 @@ export class SessionRuntime {
         await this.journal.prepare({
           attemptId: frame.attemptId,
           commandId: frame.commandId,
+          commandType: frame.commandType,
           requestFingerprint: frame.requestFingerprint,
           leaseId: frame.leaseId,
           leaseEpoch: frame.leaseEpoch,
@@ -401,38 +405,51 @@ export class SessionRuntime {
   ): Promise<void> {
     if (
       this.writesBlocked ||
+      this.writeInFlight ||
       !this.matchesFence(frame) ||
       deadline(frame.deadlineAt) <= Date.now() ||
       !isWriteCommand(frame.command)
     ) {
       return;
     }
-    const record = await this.journal.get(frame.attemptId);
-    if (!this.canAccept()) return;
-    if (
-      record === undefined ||
-      record.state !== "prepared" ||
-      record.commandId !== frame.command.commandId
-    ) {
-      return;
+    this.writeInFlight = true;
+    try {
+      const record = await this.journal.get(frame.attemptId);
+      if (!this.canAccept()) return;
+      if (
+        record === undefined ||
+        record.state !== "prepared" ||
+        record.commandId !== frame.command.commandId ||
+        ((frame.command.type === "page_request" || record.commandType === "page_request") &&
+          frame.command.type !== record.commandType)
+      ) {
+        return;
+      }
+      await this.journal.markStarted(frame.attemptId);
+      if (!this.canAccept()) return;
+      const event = await this.executeWithDeadline(frame.command, deadline(frame.deadlineAt));
+      if (event === null || !this.canAccept()) {
+        await this.journal.markUnknown(frame.attemptId);
+        this.writesBlocked = true;
+        return;
+      }
+      if (event.type === "action_result" && event.reason === "outcome_unknown") {
+        await this.journal.markUnknown(frame.attemptId);
+        this.writesBlocked = true;
+      } else {
+        await this.journal.markCompleted(frame.attemptId, event);
+      }
+      if (!this.canAccept()) return;
+      this.send({
+        type: "command_result",
+        attemptId: frame.attemptId,
+        commandId: frame.command.commandId,
+        ...this.resultFence(),
+        event,
+      });
+    } finally {
+      this.writeInFlight = false;
     }
-    await this.journal.markStarted(frame.attemptId);
-    if (!this.canAccept()) return;
-    const event = await this.executeWithDeadline(frame.command, deadline(frame.deadlineAt));
-    if (event === null || !this.canAccept()) {
-      await this.journal.markUnknown(frame.attemptId);
-      this.writesBlocked = true;
-      return;
-    }
-    await this.journal.markCompleted(frame.attemptId, event);
-    if (!this.canAccept()) return;
-    this.send({
-      type: "command_result",
-      attemptId: frame.attemptId,
-      commandId: frame.command.commandId,
-      ...this.resultFence(),
-      event,
-    });
   }
 
   private async executeWithDeadline(
@@ -454,7 +471,7 @@ export class SessionRuntime {
     const timedOut = new Promise<null>((resolve) => {
       timer = setTimeout(() => resolve(null), remaining);
     });
-    const event = await Promise.race([routeCommand(command, cdp), timedOut]);
+    const event = await Promise.race([routeCommand(command, cdp, deadlineAt), timedOut]);
     clearTimeout(timer!);
     if (event !== null) return event;
     await cdp.detach().catch(() => {});

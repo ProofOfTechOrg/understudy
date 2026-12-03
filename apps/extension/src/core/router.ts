@@ -92,8 +92,12 @@ async function routeSwitchTab(
   return { type: "action_result", commandId, ok: true };
 }
 
-export async function routeCommand(cmd: Command, session: CdpSession | null): Promise<Event> {
-  const event = await routeCommandUnchecked(cmd, session);
+export async function routeCommand(
+  cmd: Command,
+  session: CdpSession | null,
+  deadlineAt?: number,
+): Promise<Event> {
+  const event = await routeCommandUnchecked(cmd, session, deadlineAt);
   const parsed = safeParseEvent(event);
   if (
     parsed.success &&
@@ -111,6 +115,7 @@ export async function routeCommand(cmd: Command, session: CdpSession | null): Pr
 async function routeCommandUnchecked(
   cmd: Command,
   session: CdpSession | null,
+  deadlineAt?: number,
 ): Promise<Event> {
   try {
     switch (cmd.type) {
@@ -201,6 +206,8 @@ async function routeCommandUnchecked(
         const { for: waitFor, value } = cmd;
         return await withSession(session, cmd.commandId, (s) => s.wait(cmd.commandId, waitFor, value));
       }
+      case "page_request":
+        return await withSession(session, cmd.commandId, (s) => s.pageRequest(cmd, deadlineAt));
       case "resolve_ref": {
         const { ref } = cmd;
         return await withSession(session, cmd.commandId, (s) =>

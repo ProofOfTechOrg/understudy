@@ -5,8 +5,7 @@
  *
  * Two connectors, one governance class each:
  *   observe          - read (snapshot / get_tabs / wait). No approval.
- *   act              - write (click / type / navigate / key / scroll /
- *                      switch_tab). Fails closed unless the request carries a
+ *   act              - write. Fails closed unless the request carries a
  *                      flowsafe-minted grant in
  *                      requestContext['breakwater.approvedConnectors'].
  *
@@ -30,6 +29,7 @@ import {
 } from "@proofoftech/breakwater/connector-sdk";
 import {
   A11yNodeSchema,
+  ActionFailureReasonSchema,
   type Command,
   CommandStatusResponseSchema,
   type DialogRecord,
@@ -37,6 +37,7 @@ import {
   type Event,
   parseCommand,
   parseEvent,
+  PageRequestInputSchema,
   PendingCommandResponseSchema,
   type PendingCommandResponse,
   type CommandStatusResponse,
@@ -157,6 +158,7 @@ export const observeOutput = z.object({
   dialogs: z.array(DialogRecordSchema).optional(),
   /** Wait outcome, or `false` when the driver rejects a snapshot. */
   ok: z.boolean().optional(),
+  reason: ActionFailureReasonSchema.optional(),
   error: z.string().optional(),
 }).strict();
 export type ObserveOutput = z.infer<typeof observeOutput>;
@@ -187,6 +189,7 @@ export const actInput = z.object({
       dy: z.number().finite(),
     }).strict(),
     z.object({ type: z.literal("switch_tab"), tabId: ConnectorTabIdSchema }).strict(),
+    PageRequestInputSchema,
   ]),
 }).strict();
 export type ActInput = z.infer<typeof actInput>;
@@ -195,7 +198,13 @@ export const actOutput = z.object({
   ok: z.boolean(),
   url: z.string().optional(),
   error: z.string().optional(),
+  reason: ActionFailureReasonSchema.optional(),
   simulated: z.boolean().optional(),
+  pageResponse: z.object({
+    status: z.number(),
+    bodyUnavailable: z.literal(true),
+    commandId: ConnectorIdSchema.optional(),
+  }).strict().optional(),
 }).strict();
 export type ActOutput = z.infer<typeof actOutput>;
 
@@ -422,7 +431,7 @@ export function createBrowserConnectors(
   const observe = createConnector({
     id: BROWSER_OBSERVE_CONNECTOR,
     description:
-      "Observe the browser session: a11y-tree/DOM/screenshot snapshot of the page (target elements by the returned refs), list open tabs, read recent page dialogs the browser auto-handled, or wait for load/idle/ms. Read-only.",
+      "Observe the browser session: snapshot the page, list open tabs, read recent dialogs, or wait. Read-only.",
     inputSchema: observeInput,
     outputSchema: observeOutput,
     permissions: { sideEffect: "read", egress },
@@ -447,7 +456,7 @@ export function createBrowserConnectors(
             };
           }
           if (ev.type === "action_result" && !ev.ok) {
-            return { ok: false, error: ev.error };
+            return { ok: false, error: ev.error, ...(ev.reason === undefined ? {} : { reason: ev.reason }) };
           }
           break;
         case "get_tabs":
@@ -466,8 +475,8 @@ export function createBrowserConnectors(
   const act = createConnector({
     id: BROWSER_ACT_CONNECTOR,
     description:
-      "Perform a state-changing browser action (click/type/navigate/key/scroll/switch_tab) in the session. Requires approval. " +
-      "NEVER put passwords, API keys, card numbers, card security codes, or other credentials in type.text.",
+      "Perform a state-changing browser action or an approved same-origin page request. Requires approval. " +
+      "NEVER put passwords, API keys, card numbers, card security codes, or other credentials in any command input.",
     inputSchema: actInput,
     outputSchema: actOutput,
     permissions: {
@@ -481,7 +490,20 @@ export function createBrowserConnectors(
     execute: async (input, ctx, runtime): Promise<ActOutput> => {
       const command = toCommand(input.action, await idempotencyCommandId(ctx));
       const ev = await callUnderstudy(runtime, env, input.sessionId, command);
-      if (ev.type === "action_result") return { ok: ev.ok, url: ev.url, error: ev.error };
+      if (ev.type === "action_result") {
+        return { ok: ev.ok, url: ev.url, error: ev.error, ...(ev.reason === undefined ? {} : { reason: ev.reason }) };
+      }
+      if (command.type === "page_request" && ev.type === "page_request_result") {
+        // The idempotency store persists connector output.
+        return {
+          ok: ev.status >= 200 && ev.status < 300,
+          pageResponse: {
+            status: ev.status,
+            bodyUnavailable: true,
+            ...(command.method === undefined || command.method === "GET" ? { commandId: command.commandId } : {}),
+          },
+        };
+      }
       throw new Error(`act: unexpected event '${ev.type}'`);
     },
     // Simulation: the service checks the ref still resolves (via its internal
@@ -495,7 +517,13 @@ export function createBrowserConnectors(
         dryRun: true,
       });
       if (ev.type === "action_result") {
-        return { ok: ev.ok, url: ev.url, error: ev.error, simulated: true };
+        return {
+          ok: ev.ok,
+          url: ev.url,
+          error: ev.error,
+          simulated: true,
+          ...(ev.reason === undefined ? {} : { reason: ev.reason }),
+        };
       }
       throw new Error(`act(dryRun): unexpected event '${ev.type}'`);
     },
