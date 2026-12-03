@@ -58,20 +58,24 @@ pnpm --filter @understudy/extension build:store
 pnpm --filter @understudy/extension zip:store
 ```
 
-`test:e2e` launches local Chrome with the store build. It verifies bounded
+`test:e2e` validates the store manifest and launches local Chrome with the internal E2E build. It verifies bounded
 semantic capture on a 10,000-element document, offscreen find, inspect,
 pagination, same-process and OOPIF frames, shadow DOM, structured deltas, and
 stale refs. It also verifies that worker eviction expires refs and cursors.
 
-Load `.output/chrome-mv3/` for internal testing, `.output/chrome-mv3-staging/` for hosted staging, or `.output/chrome-mv3-store/` for store acceptance. The staging build has the stable extension ID `ebpcldlibljfjhcfknagjcdmhggeknfc` and connects only to `https://staging.understudy.proofof.tech`. The store build connects only to `https://understudy.proofof.tech` and has no pinned key.
+Load `.output/chrome-mv3/` for internal testing, `.output/chrome-mv3-staging/` for hosted staging, or `.output/chrome-mv3-store/` for store acceptance. The staging build has the stable extension ID `ebpcldlibljfjhcfknagjcdmhggeknfc` and connects only to `https://staging.understudy.proofof.tech`. The store build omits a pinned key and connects to Understudy at `https://understudy.proofof.tech` and Smart Compliance Platform (SCP) at `https://browser.nomixhq.com`.
 
 `store-release.json` records the manually submitted or published Chrome Web Store artifact for ID `lbmbdjjaodgipnleaggclnobbijpadee`. Production deployment requires `status: "published"` and normalized build contents equal to that record. ZIP timestamps and compression do not affect this gate.
 
 ## Pair a browser
 
-Sign in at `https://understudy.proofof.tech/dashboard` and select **Pair this browser**. The CSRF-protected POST mints an opaque single-use offer. The dashboard sends it directly to the installed extension with `chrome.runtime.sendMessage`; the offer never enters a URL, browser history, or referrer.
+For Understudy, sign in at `https://understudy.proofof.tech/dashboard` and select **Pair this browser**. The CSRF-protected POST creates a single-use offer. The dashboard sends it directly to the installed extension with `chrome.runtime.sendMessage` and keeps it out of the URL.
 
-The extension accepts only the exact sender page `https://understudy.proofof.tech/dashboard/pair`, an exact two-field schema, and a 43-character base64url offer. Re-pairing a live installation rotates the existing device credential without releasing its assignments. A locally detected revocation omits its dead credential. If a browser was revoked while offline and still submits that credential, pairing returns a fresh device identity and the extension durably fences and discards stale local ownership before activating it, including across service-worker restarts. A different Chrome profile creates a separate browser.
+For SCP, create an offer in the SCP console and open its pairing link in the Chrome profile you want to enroll. SCP's API creates the offer. The gateway serves `https://browser.nomixhq.com/dashboard/pair`, which removes the offer fragment from the current history entry with `history.replaceState` on load before sending the offer to the extension. The fragment stays out of the HTTP request. Chrome may briefly record it in history before the page runs. The offer expires after 10 minutes and is single-use.
+
+The extension accepts the exact `/dashboard/pair` page at any service origin compiled into the build. It ignores a fragment and refuses sender URLs with a query string. It requires the two-field message schema and a 43-character base64url offer. The sender page determines where the extension claims the offer, and the extension saves that origin with the profile for future connections.
+
+Re-pairing with the same service rotates the existing device credential without releasing its assignments. Pairing with a different service creates a device there while the extension releases any old assignments. A locally detected revocation omits its dead credential. If a browser was revoked while offline and still submits that credential, pairing returns a fresh device identity and the extension durably fences and discards stale local ownership before activating it, including across service-worker restarts. A different Chrome profile creates a separate browser.
 
 An empty default origin policy is valid, but the device cannot accept a session until configured.
 

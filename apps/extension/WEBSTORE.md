@@ -15,7 +15,10 @@ curl --fail --silent --show-error https://understudy.proofof.tech/privacy >/dev/
 Confirm `manifest.json` is at the archive root. Distribution is unlisted, free,
 all regions, category Productivity → Tools.
 
-Submit the exact ZIP built from the final clean `dev` release commit. Record that commit and the raw ZIP SHA-256 outside Git while review is pending. Do not reuse an artifact built before the deployment and staging changes.
+For a protocol change, submit after SCP's matching protocol fork is live and
+the release commit has reached `master`. Follow [the protocol release order](RUNBOOK.md#release-a-protocol-change).
+Submit the exact ZIP built from the final clean `dev` release commit. Record
+that commit and the raw ZIP SHA-256 outside Git while review is pending.
 
 After Chrome Web Store reports the item as published, return to the exact source commit and record the published artifact:
 
@@ -26,7 +29,12 @@ pnpm --filter @understudy/extension record:store-release -- \
 pnpm --filter @understudy/extension verify:store-release
 ```
 
-Run the recorder from a clean checkout of the exact submitted commit and replace `source_commit_sha` with that checkout's full `HEAD`. The recorder rejects a dirty tree, a different commit, or an abbreviated SHA. Commit the resulting `store-release.json` separately on `dev`, then promote `dev` to `master`. Never set `published` while the item remains in review.
+Run the recorder from a clean checkout of the exact submitted commit and replace
+`source_commit_sha` with that checkout's full `HEAD`. The recorder rejects a dirty
+tree, a different commit, or an abbreviated SHA. Commit the resulting
+`store-release.json` separately on `dev` and promote the marker to `master`.
+The production deployment gate requires the published marker and the matching
+build contents.
 
 ## Listing copy
 
@@ -40,9 +48,9 @@ can operate controlled tabs on exact origins you allow.
 ```text
 UNDERSTUDY IS BETA SOFTWARE.
 
-Understudy pairs a dedicated Chrome profile with the hosted Understudy service. An AI client you authorize can open and operate extension-owned tabs only on exact website origins you allow.
+Understudy pairs a dedicated Chrome profile with the hosted Understudy service or the Smart Compliance Platform gateway. An AI client you authorize can open and operate extension-owned tabs only on exact website origins you allow.
 
-Pairing is approved directly between the Understudy dashboard and the installed extension. The side panel shows device and policy state, controlled-window inventory, connection recovery, an emergency stop, and a local troubleshooting log.
+Pair from your service's dashboard. The side panel shows device and policy state, controlled-window inventory, connection recovery, an emergency stop, and a local troubleshooting log.
 
 Understudy does not choose tasks or approve actions. Your connected AI client selects bounded semantic page elements and requests actions. Element references are opaque and checked again before use; the extension does not expose selectors or automatically redirect an action to a changed target. You control pairing, allowed origins, API or OAuth connections, and device revocation.
 
@@ -72,9 +80,9 @@ Pair Chrome with Understudy so an AI client the user authorizes can operate exte
 - `alarms`: provide a Manifest V3 wake-up backstop for connection recovery,
   policy/inventory reconciliation, and exact controlled-window cleanup.
 - `sidePanel`: pair, show connection and policy state, and stop hosting.
-- `https://understudy.proofof.tech/*`: receive direct one-time pairing offers,
-  request short-lived connect tickets, and exchange validated control/session
-  frames over HTTPS and WSS.
+- `https://understudy.proofof.tech/*` and `https://browser.nomixhq.com/*` allow
+  the extension to receive pairing offers, request short-lived connect tickets,
+  and exchange control and session frames with the service that paired the profile.
 
 The package requests neither `tabs` nor `activeTab`. Select **No remote code**:
 all executable code is bundled; remote commands are validated data, not code.

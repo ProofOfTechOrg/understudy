@@ -19,13 +19,19 @@ import { resolveAttendedTransition } from "../core/attended-switch";
 import { sendIfPeerCurrent } from "../core/peer-binding";
 import { routeCommand } from "../core/router";
 import { RetryableStartupGate } from "../core/startup-gate";
-import { externalPairingOffer } from "../core/external-pairing";
 import {
-  DEFAULT_SERVICE_ORIGIN,
+  externalPairingOffer,
+  externalPairingStatusRequest,
+  type ExternalPairingStatusRequest,
+} from "../core/external-pairing";
+import {
+  createPairingClaimId,
   PairingError,
   PairingClaimCoordinator,
   type PairingClaim,
+  type PairingOffer,
   redeemPairingOffer,
+  samePairingOffer,
 } from "../core/pairing-client";
 import { ReconnectingWs } from "../core/ws-client";
 import { deleteObsoleteDatabase } from "../core/delete-obsolete-database";
@@ -44,6 +50,7 @@ import type {
   SwMsg,
   WsStatus,
 } from "../messaging";
+import { SERVICE_ORIGIN, SERVICE_ORIGINS } from "../service-origin";
 import { controlledTabInfo } from "../tabs";
 
 // Attended URLs can contain a legacy extension token. Keep them in
@@ -55,6 +62,21 @@ const ATTACHED_TAB_KEY = "understudy:attachedTabId";
 const ATTACHMENT_ID_KEY = "understudy:attachmentId";
 const BACKSTOP_ALARM = "ws-backstop";
 const LOG_CAP = 50;
+const PAIRING_OFFER_TTL_MS = 10 * 60_000;
+
+type PairingReply = { ok: false } | { ok: true; status?: "closing_previous_sessions" };
+type ExternalPairingReply =
+  | PairingReply
+  | { status: "expiry_required" | "pairing" }
+  | { status: "confirmation_pending"; confirmationId: string };
+
+interface HeldPairing {
+  id: string;
+  offer: PairingOffer;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+  replaces: { serviceOrigin: string; deviceId: string } | null;
+}
 
 // ── Module-scope singletons — rebuilt on every SW wake ───────────────────────
 // WXT re-runs main() when the service worker is revived, so these are re-created
@@ -79,6 +101,10 @@ let wsIsolationFailed = false;
 let wsSwitchRequest = 0;
 let wsSwitchTail: Promise<unknown> = Promise.resolve();
 let pairingTail: Promise<void> = Promise.resolve();
+let pairingRecovery: Promise<void> = Promise.resolve();
+let scheduledPairing: { serviceOrigin: string; request: number } | null = null;
+let heldPairing: HeldPairing | null = null;
+let confirmedPairing: { id: string; serviceOrigin: string; reply?: PairingReply } | null = null;
 
 let session: CdpSession | null = null;
 let attachedTitle: string | undefined;
@@ -87,6 +113,7 @@ let attachmentId: string | null = null;
 let pairingState: StateMsg["pairing"];
 let hostingStopRequested = false;
 let hostingStopRequest = 0;
+let lastStopAllRequest = 0;
 
 interface AttendedRuntime {
   dedupe: WriteDedupe;
@@ -115,7 +142,7 @@ let attendedWritesBlocked = false;
 let attendedTerminal = false;
 const profileClient = new ProfileClient(
   () => broadcastState(),
-  __UNDERSTUDY_ORIGIN_PINNED__ ? DEFAULT_SERVICE_ORIGIN : undefined,
+  __UNDERSTUDY_ORIGIN_PINNED__ ? SERVICE_ORIGINS : undefined,
 );
 const pairingClaims = new PairingClaimCoordinator(browser.storage.local);
 
@@ -156,18 +183,14 @@ export default defineBackground({
     const pairingRecoveryRequest = ++hostingStopRequest;
     if (__UNDERSTUDY_STORE__) {
       fireAndForget("store startup", () => storeRuntimeGate.wait());
-      fireAndForget("pairing recovery", async () => {
-        await storeRuntimeGate.wait();
-        await recoverPendingPairing(pairingRecoveryRequest);
-      });
     } else {
       fireAndForget("ensureConnection", ensureConnection);
       fireAndForget("reconcileAttachment", reconcileAttachment);
       fireAndForget("profileClient", () => profileClient.start());
-      fireAndForget("pairing recovery", () =>
-        recoverPendingPairing(pairingRecoveryRequest),
-      );
     }
+    pairingRecovery = (__UNDERSTUDY_STORE__ ? storeRuntimeGate.wait() : Promise.resolve())
+      .then(() => recoverPendingPairing(pairingRecoveryRequest));
+    fireAndForget("pairing recovery", () => pairingRecovery);
   },
 });
 
@@ -983,21 +1006,130 @@ async function setWsUrl(url: string): Promise<void> {
 function onExternalMessage(
   message: unknown,
   sender: Browser.runtime.MessageSender,
-  sendResponse: (response: { ok: boolean }) => void,
+  sendResponse: (response: ExternalPairingReply) => void,
 ): true {
   const offer = externalPairingOffer(message, sender);
   if (offer === null) {
-    sendResponse({ ok: false });
+    const status = externalPairingStatusRequest(message, sender);
+    sendResponse(status === null ? { ok: false } : externalPairingStatus(status));
     return true;
   }
-  const request = ++hostingStopRequest;
-  hostingStopRequested = false;
-  const redemption = schedulePairing(offer, request);
-  void redemption.then(
-    (paired) => sendResponse({ ok: paired }),
+  const { expiresAt, ...pairingOffer } = offer;
+  void receivePairingOffer(pairingOffer, expiresAt).then(
+    sendResponse,
     () => sendResponse({ ok: false }),
   );
   return true;
+}
+
+async function receivePairingOffer(
+  offer: PairingOffer,
+  expiresAt: number | undefined,
+): Promise<ExternalPairingReply> {
+  const stopAtReceipt = lastStopAllRequest;
+  // Recovery can change the controlling service before the offer is classified.
+  try {
+    await pairingRecovery;
+  } catch {
+    if (__UNDERSTUDY_STORE__) await storeRuntimeGate.wait();
+    else await profileClient.start();
+  }
+  const now = Date.now();
+  if (
+    stopAtReceipt !== lastStopAllRequest ||
+    (expiresAt !== undefined && expiresAt <= now)
+  ) {
+    return { ok: false };
+  }
+  const pending = heldPairing;
+  if (pending !== null && samePairingOffer(pending.offer, offer)) {
+    return pending.expiresAt > now
+      ? { status: "confirmation_pending", confirmationId: pending.id }
+      : { ok: false };
+  }
+  const profile = profileClient.publicConfig();
+  const stagedOrigin = profileClient.stagedServiceOrigin();
+  if (
+    hostingStopRequested ||
+    (scheduledPairing !== null && scheduledPairing.serviceOrigin !== offer.serviceOrigin) ||
+    (stagedOrigin !== null && stagedOrigin !== offer.serviceOrigin) ||
+    offer.serviceOrigin !== (profile?.serviceOrigin ?? SERVICE_ORIGIN) ||
+    (offer.serviceOrigin !== SERVICE_ORIGIN && profileClient.blockedReason() === "credential_revoked")
+  ) {
+    if (expiresAt === undefined) return { status: "expiry_required" };
+    clearHeldPairing();
+    const id = createPairingClaimId();
+    const deadline = Math.min(expiresAt, now + PAIRING_OFFER_TTL_MS);
+    const timer = setTimeout(() => {
+      if (heldPairing?.id !== id) return;
+      clearHeldPairing();
+      broadcastState();
+    }, deadline - now);
+    heldPairing = {
+      id,
+      offer,
+      expiresAt: deadline,
+      timer,
+      replaces: profile === null
+        ? null
+        : { serviceOrigin: profile.serviceOrigin, deviceId: profile.deviceId },
+    };
+    broadcastState();
+    return { status: "confirmation_pending", confirmationId: id };
+  }
+  return schedulePairing(offer, ++hostingStopRequest);
+}
+
+function externalPairingStatus({
+  confirmationId,
+  serviceOrigin,
+}: ExternalPairingStatusRequest): ExternalPairingReply {
+  const pending = heldPairing;
+  if (pending?.id === confirmationId && pending.offer.serviceOrigin === serviceOrigin) {
+    return pending.expiresAt > Date.now()
+      ? { status: "confirmation_pending", confirmationId }
+      : { ok: false };
+  }
+  if (confirmedPairing?.id === confirmationId && confirmedPairing.serviceOrigin === serviceOrigin) {
+    return confirmedPairing.reply ?? { status: "pairing" };
+  }
+  return { ok: false };
+}
+
+function clearHeldPairing(): void {
+  if (heldPairing === null) return;
+  clearTimeout(heldPairing.timer);
+  heldPairing = null;
+}
+
+function decidePairing(confirmationId: string, confirm: boolean): void {
+  const pending = heldPairing;
+  if (pending?.id !== confirmationId) return;
+  clearHeldPairing();
+  const current = profileClient.publicConfig();
+  if (
+    !confirm ||
+    pending.expiresAt <= Date.now() ||
+    pending.replaces?.serviceOrigin !== current?.serviceOrigin ||
+    pending.replaces?.deviceId !== current?.deviceId
+  ) {
+    broadcastState();
+    return;
+  }
+  const confirmation: NonNullable<typeof confirmedPairing> = {
+    id: pending.id,
+    serviceOrigin: pending.offer.serviceOrigin,
+  };
+  confirmedPairing = confirmation;
+  hostingStopRequested = false;
+  void schedulePairing(pending.offer, ++hostingStopRequest).then(
+    (reply) => {
+      confirmation.reply = reply;
+    },
+    () => {
+      confirmation.reply = { ok: false };
+    },
+  );
 }
 
 function onConnect(port: Browser.runtime.Port): void {
@@ -1017,9 +1149,15 @@ function handlePanelMsg(msg: PanelMsg, port: Browser.runtime.Port): void {
     pushState(port);
     return;
   }
+  if (msg.type === "confirmPairing" || msg.type === "cancelPairing") {
+    decidePairing(msg.confirmationId, msg.type === "confirmPairing");
+    return;
+  }
   if (msg.type === "stopAll") {
     const request = ++hostingStopRequest;
+    lastStopAllRequest = request;
     hostingStopRequested = true;
+    clearHeldPairing();
     pairingState = undefined;
     const stopping = pairingClaims.cancel().then(() =>
       __UNDERSTUDY_STORE__
@@ -1071,19 +1209,21 @@ function handlePanelMsg(msg: PanelMsg, port: Browser.runtime.Port): void {
   }
 }
 
-// The dashboard offer is redeemed only after Chrome verifies the external sender.
-function schedulePairing(offer: string, request: number): Promise<boolean> {
+function schedulePairing(offer: PairingOffer, request: number): Promise<PairingReply> {
+  scheduledPairing = { serviceOrigin: offer.serviceOrigin, request };
   pairingState = { phase: "pairing" };
   broadcastState();
   const queued = pairingClaims.request(offer);
-  const redemption = pairingTail.then(async () => {
+  const redemption = pairingTail.then(async (): Promise<PairingReply> => {
     try {
       await queued;
-      if (request !== hostingStopRequest) return false;
+      if (request !== hostingStopRequest) return { ok: false };
       return await pairDevice(offer, request);
     } catch (cause) {
       reportPairingFailure(cause, request);
-      return false;
+      return { ok: false };
+    } finally {
+      if (scheduledPairing?.request === request) scheduledPairing = null;
     }
   });
   pairingTail = redemption.then(
@@ -1094,25 +1234,25 @@ function schedulePairing(offer: string, request: number): Promise<boolean> {
 }
 
 async function pairDevice(
-  targetOffer: string | null,
+  targetOffer: PairingOffer | null,
   request: number,
-): Promise<boolean> {
+): Promise<PairingReply> {
   for (;;) {
     let claim: PairingClaim | null = null;
     try {
-      claim = await pairingClaims.next(targetOffer, async () => {
+      claim = await pairingClaims.next(targetOffer, async (serviceOrigin) => {
         if (__UNDERSTUDY_STORE__) await storeRuntimeGate.wait();
-        return profileClient.pairingCredential();
+        return profileClient.pairingCredential(serviceOrigin);
       });
-      if (claim === null) return false;
+      if (claim === null) return { ok: false };
       if (!(await pairingClaims.markDispatched(claim))) {
-        if (request !== hostingStopRequest) return false;
+        if (request !== hostingStopRequest) return { ok: false };
         continue;
       }
       const result = await redeemPairingOffer(
         claim.offer,
         claim.previousCredential,
-        DEFAULT_SERVICE_ORIGIN,
+        claim.serviceOrigin,
         claim.claimId,
       );
       const disposition = await pairingClaims.disposition(claim);
@@ -1128,15 +1268,16 @@ async function pairDevice(
         originPolicy: result.originPolicy,
         policyVersion: result.policyVersion,
       };
+      let transition: "active" | "staged" = "active";
       try {
         await profileClient.configurePaired(
           recoveredConfig,
           claim.previousCredential,
         );
       } catch (cause) {
-        if (!(await profileClient.pairingTransitionPersisted(recoveredConfig))) {
-          throw cause;
-        }
+        const persisted = await profileClient.persistedPairingTransition(recoveredConfig);
+        if (persisted === null) throw cause;
+        transition = persisted;
       }
       const committedDisposition = await pairingClaims.disposition(claim);
       if (committedDisposition === null) {
@@ -1144,33 +1285,34 @@ async function pairDevice(
       }
       if (!committedDisposition.allowHosting) {
         await profileClient.stopAll();
+      } else if (transition === "staged") {
+        // The dispatched claim recovers the pairing if cleanup cannot promote the staged profile.
+        return request === hostingStopRequest &&
+          (targetOffer === null || samePairingOffer(claim, targetOffer))
+          ? reportPairingSuccess(true)
+          : { ok: false };
       }
       if (!(await pairingClaims.complete(claim))) {
         throw new Error("pairing intent changed before durable completion");
       }
     } catch (cause) {
-      if (cause instanceof PairingError && cause.status === 404 && claim !== null) {
-        await pairingClaims.reject(claim).catch(() => {});
-        if (
-          claim.offer !== targetOffer &&
-          request === hostingStopRequest
-        ) {
-          continue;
+      let advance = false;
+      if (claim !== null) {
+        if (cause instanceof PairingError && cause.status === 404) {
+          const rejected = await pairingClaims.reject(claim).catch(() => false);
+          advance = rejected && (targetOffer === null || !samePairingOffer(claim, targetOffer));
+        } else {
+          advance = await pairingClaims.rejectBeforeDifferentService(claim).catch(() => false);
         }
       }
+      if (advance && request === hostingStopRequest) continue;
       if (targetOffer !== null) reportPairingFailure(cause, request);
-      return false;
+      return { ok: false };
     }
 
-    if (request !== hostingStopRequest) return false;
+    if (request !== hostingStopRequest) return { ok: false };
     if (targetOffer === null) continue;
-    if (claim.offer === targetOffer) {
-      pairingState = { phase: "success" };
-      log("paired with account; unattended hosting enabled");
-      broadcastState();
-      return true;
-    }
-    if (request !== hostingStopRequest) return false;
+    if (samePairingOffer(claim, targetOffer)) return reportPairingSuccess();
   }
 }
 
@@ -1183,6 +1325,17 @@ async function recoverPendingPairing(request: number): Promise<void> {
   );
   await redemption;
   if (request === hostingStopRequest) broadcastState();
+}
+
+function reportPairingSuccess(closingPreviousSessions = false): PairingReply {
+  pairingState = closingPreviousSessions
+    ? { phase: "success", closingPreviousSessions: true }
+    : { phase: "success" };
+  log(closingPreviousSessions
+    ? "Pairing saved while the previous service’s sessions close."
+    : "Paired with account.");
+  broadcastState();
+  return closingPreviousSessions ? { ok: true, status: "closing_previous_sessions" } : { ok: true };
 }
 
 function reportPairingFailure(cause: unknown, request: number): void {
@@ -1210,6 +1363,11 @@ function buildAttached(): AttachedTab | null {
 function buildState(): StateMsg {
   const blockedReason = profileClient.blockedReason();
   const profileConfig = profileClient.publicConfig();
+  const pending = heldPairing !== null && heldPairing.expiresAt > Date.now() ? heldPairing : null;
+  const pairing: StateMsg["pairing"] = pairingState?.closingPreviousSessions &&
+    profileClient.stagedServiceOrigin() === null
+    ? { phase: "success" }
+    : pairingState;
   return {
     type: "state",
     wsStatus,
@@ -1221,7 +1379,14 @@ function buildState(): StateMsg {
       hostingStopRequested && profileConfig !== null
         ? { ...profileConfig, unattendedEnabled: false }
         : profileConfig,
-    ...(pairingState === undefined ? {} : { pairing: pairingState }),
+    ...(pairing === undefined ? {} : { pairing }),
+    ...(pending === null ? {} : {
+      pairingConfirmation: {
+        id: pending.id,
+        serviceHost: new URL(pending.offer.serviceOrigin).host,
+        replacesHost: pending.replaces === null ? null : new URL(pending.replaces.serviceOrigin).host,
+      },
+    }),
     ...(blockedReason === null ? {} : { profileStatusReason: blockedReason }),
     logs: [...logBuffer],
   };

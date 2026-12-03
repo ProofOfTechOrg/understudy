@@ -9,7 +9,7 @@ import type {
   ProfileBlockReason,
   SwMsg,
 } from "../../messaging";
-import { DASHBOARD_URL, PRIVACY_URL } from "../../service-origin";
+import { DASHBOARD_URL, pairingManagementUrl, PRIVACY_URL } from "../../service-origin";
 
 const SUPPORT_URL = "https://github.com/ProofOfTechOrg/understudy/issues";
 const RECONNECT_DELAY_MS = 500;
@@ -72,9 +72,12 @@ export function App(): ReactElement {
   }, []);
 
   const pairing = swState?.pairing;
+  const confirmation = swState?.pairingConfirmation;
   const isLoading = swState === null;
   const isPairing = pairing?.phase === "pairing";
   const profileConfig = swState?.profileConfig ?? null;
+  const serviceHost = profileConfig === null ? null : new URL(profileConfig.serviceOrigin).host;
+  const pairingUrl = profileConfig === null ? DASHBOARD_URL : pairingManagementUrl(profileConfig.serviceOrigin);
   const controlledTabs = swState?.controlledTabs ?? 0;
   const isPaired = profileConfig !== null;
   const status = deriveHostStatus(swState);
@@ -83,8 +86,9 @@ export function App(): ReactElement {
     (profileConfig?.unattendedEnabled === true || controlledTabs > 0);
   const pairingNotice = pairingNoticeFor(
     pairing ?? null,
-    swState?.profileStatus,
+    status,
     swState?.profileStatusReason,
+    serviceHost,
   );
 
   const stopHosting = (): void => {
@@ -131,13 +135,40 @@ export function App(): ReactElement {
             <h2>{isPaired ? "Replace pairing" : "Pair this browser"}</h2>
           </div>
         </div>
-        <p className="card-intro">
-          Use the dashboard to send a one-time offer directly to this extension.
-          Pairing credentials never appear in a URL or require transcription.
-        </p>
+        {confirmation === undefined ? null : (
+          <section
+            key={confirmation.id}
+            className="pairing-confirmation"
+            aria-labelledby="pairing-confirmation-title"
+          >
+            <p className="result-note" id="pairing-confirmation-title" role="status">
+              Allow <strong>{confirmation.serviceHost}</strong> to control this browser?
+              {confirmation.replacesHost === null ? null : (
+                <> This replaces the pairing with <strong>{confirmation.replacesHost}</strong>.</>
+              )}
+            </p>
+            <div className="form-actions">
+              <button
+                className="button button-primary"
+                type="button"
+                onClick={() => send({ type: "confirmPairing", confirmationId: confirmation.id })}
+              >
+                Confirm pairing
+              </button>
+              <button
+                className="button button-secondary"
+                type="button"
+                onClick={() => send({ type: "cancelPairing", confirmationId: confirmation.id })}
+              >
+                Cancel
+              </button>
+            </div>
+          </section>
+        )}
+        <p className="card-intro">Send a one-time pairing offer from your service’s dashboard.</p>
         <a
           className="button button-primary dashboard-link"
-          href={DASHBOARD_URL}
+          href={pairingUrl}
           target="_blank"
           rel="noreferrer"
         >
@@ -145,8 +176,8 @@ export function App(): ReactElement {
         </a>
         <PairingStatus notice={pairingNotice} />
         <p className="privacy-note" id="pairing-help">
-          Re-pairing rotates this installation’s credential. Only exact origins
-          allowed in your dashboard can be operated.
+          Re-pairing with your current service rotates this installation’s credential.
+          The extension operates on the origins your service allows.
         </p>
       </section>
 
@@ -158,6 +189,9 @@ export function App(): ReactElement {
           </div>
           <span className={`signal signal-${statusClass(status)}`} aria-hidden="true" />
         </div>
+        {serviceHost === null ? null : (
+          <p className="host-copy">Controlled by <strong>{serviceHost}</strong></p>
+        )}
         <HostStatusCopy
           status={status}
           reason={swState?.profileStatusReason}
@@ -239,8 +273,9 @@ interface PairingNotice {
 
 function pairingNoticeFor(
   pairing: PairingState | null,
-  profileStatus: StateSnapshot["profileStatus"] | undefined,
+  status: HostStatus,
   statusReason: ProfileBlockReason | undefined,
+  serviceHost: string | null,
 ): PairingNotice | null {
   let message: string | undefined;
   let warning = false;
@@ -249,15 +284,16 @@ function pairingNoticeFor(
   } else if (pairing?.phase === "error") {
     message = pairing.message ?? "Pairing failed. Send a fresh dashboard offer.";
     warning = true;
+  } else if (pairing?.closingPreviousSessions) {
+    message = "Pairing saved. Closing the previous service’s sessions…";
   } else if (statusReason !== undefined) {
     message = BLOCK_REASON_COPY[statusReason];
     warning = true;
   } else if (
     pairing?.phase === "success" &&
-    profileStatus !== "connected" &&
-    profileStatus !== "error"
+    status === "Connecting"
   ) {
-    message = "Pairing complete. Connecting to Understudy…";
+    message = serviceHost === null ? "Pairing complete." : `Pairing complete. Connecting to ${serviceHost}…`;
   }
   return message === undefined ? null : { message, warning };
 }

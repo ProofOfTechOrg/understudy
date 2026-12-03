@@ -137,13 +137,14 @@ function run(command, args, cwd) {
 }
 
 function storeManifest() {
+  const matches = ["https://understudy.proofof.tech/*", "https://browser.nomixhq.com/*"];
   return {
     name: "Understudy Beta",
     version: "0.2.0",
     homepage_url: "https://understudy.proofof.tech/dashboard",
-    host_permissions: ["https://understudy.proofof.tech/*"],
+    host_permissions: [...matches],
     externally_connectable: {
-      matches: ["https://understudy.proofof.tech/*"],
+      matches: [...matches],
     },
   };
 }

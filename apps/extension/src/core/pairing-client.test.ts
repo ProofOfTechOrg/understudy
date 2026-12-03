@@ -17,6 +17,8 @@ const OFFER = "a".repeat(43);
 const PREVIOUS_CREDENTIAL = `udt_v2_${"b".repeat(43)}`;
 const RECOVERED_CREDENTIAL = `udt_v2_${"e".repeat(43)}`;
 const CLAIM_ID = "d".repeat(43);
+const SCP_ORIGIN = "https://browser.nomixhq.com";
+const UNDERSTUDY_OFFER = { offer: OFFER, serviceOrigin: DEFAULT_SERVICE_ORIGIN };
 const VALID_BODY = {
   serviceOrigin: "https://understudy.proofof.tech",
   deviceId: "00000000-0000-4000-8000-000000000001",
@@ -65,6 +67,7 @@ describe("redeemPairingOffer", () => {
       `${DEFAULT_SERVICE_ORIGIN}/v1/pairing/claim`,
       expect.objectContaining({
         method: "POST",
+        redirect: "error",
         body: JSON.stringify({
           offer: OFFER,
           claimId: CLAIM_ID,
@@ -73,6 +76,29 @@ describe("redeemPairingOffer", () => {
       }),
     );
     expect(result).toEqual(VALID_BODY);
+  });
+
+  it("redeems an SCP offer at the SCP claim endpoint", async () => {
+    const body = { ...VALID_BODY, serviceOrigin: SCP_ORIGIN };
+    const fetchMock = stubFetch(200, body);
+
+    await expect(redeemPairingOffer(OFFER, undefined, SCP_ORIGIN, CLAIM_ID))
+      .resolves.toEqual(body);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://browser.nomixhq.com/v1/pairing/claim",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ offer: OFFER, claimId: CLAIM_ID }),
+      }),
+    );
+  });
+
+  it("refuses to send an offer to an unlisted service origin", async () => {
+    const fetchMock = stubFetch(200, VALID_BODY);
+
+    await expect(redeemPairingOffer(OFFER, PREVIOUS_CREDENTIAL, "https://other.example"))
+      .rejects.toThrow(PairingError);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("rejects malformed offers and credentials before any network call", async () => {
@@ -102,10 +128,13 @@ describe("redeemPairingOffer", () => {
     await expect(redeemPairingOffer(OFFER)).rejects.toThrow(/unreadable reply/);
   });
 
-  it("rejects a pairing response from a different service authority", async () => {
+  it.each([
+    "https://staging.understudy.proofof.tech",
+    SCP_ORIGIN,
+  ])("rejects a pairing response claiming a different service authority %s", async (serviceOrigin) => {
     stubFetch(200, {
       ...VALID_BODY,
-      serviceOrigin: "https://staging.understudy.proofof.tech",
+      serviceOrigin,
     });
 
     await expect(redeemPairingOffer(OFFER)).rejects.toThrow(
@@ -142,16 +171,39 @@ describe("PairingClaimCoordinator", () => {
     expect(values[PAIRING_CLAIM_KEY]).toBeUndefined();
   });
 
+  it("removes a durable claim with an unlisted origin before resolving its proof", async () => {
+    const { values, storage } = storageFixture({
+      [PAIRING_CLAIM_KEY]: {
+        version: 4,
+        active: {
+          ...UNDERSTUDY_OFFER,
+          serviceOrigin: "https://other.example",
+          claimId: CLAIM_ID,
+          phase: "preparing",
+          previousCredential: null,
+        },
+        queued: null,
+        stopRequested: false,
+      },
+    });
+    const getCredential = vi.fn(async () => PREVIOUS_CREDENTIAL);
+
+    await expect(new PairingClaimCoordinator(storage).next(null, getCredential))
+      .resolves.toBeNull();
+    expect(getCredential).not.toHaveBeenCalled();
+    expect(values[PAIRING_CLAIM_KEY]).toBeUndefined();
+  });
+
   it("persists an offer before resolving its credential proof", async () => {
     const { values, storage } = storageFixture();
     const coordinator = new PairingClaimCoordinator(storage);
 
-    await coordinator.request(OFFER);
+    await coordinator.request(UNDERSTUDY_OFFER);
 
     expect(values[PAIRING_CLAIM_KEY]).toEqual({
-      version: 3,
+      version: 4,
       active: expect.objectContaining({
-        offer: OFFER,
+        ...UNDERSTUDY_OFFER,
         phase: "preparing",
         previousCredential: null,
       }),
@@ -160,7 +212,7 @@ describe("PairingClaimCoordinator", () => {
     });
 
     await expect(
-      coordinator.next(OFFER, () => Promise.resolve(PREVIOUS_CREDENTIAL)),
+      coordinator.next(UNDERSTUDY_OFFER, () => Promise.resolve(PREVIOUS_CREDENTIAL)),
     ).resolves.toEqual(
       expect.objectContaining({
         offer: OFFER,
@@ -192,7 +244,7 @@ describe("PairingClaimCoordinator", () => {
     };
     const coordinator = new PairingClaimCoordinator(storage);
 
-    const claiming = coordinator.request(OFFER);
+    const claiming = coordinator.request(UNDERSTUDY_OFFER);
     await vi.waitFor(() => expect(storage.set).toHaveBeenCalledOnce());
     const clearing = coordinator.cancel();
     releaseSet();
@@ -205,8 +257,8 @@ describe("PairingClaimCoordinator", () => {
     const { values, storage } = storageFixture();
     const coordinator = new PairingClaimCoordinator(storage);
 
-    await coordinator.request(OFFER);
-    await coordinator.next(OFFER, () => Promise.resolve(PREVIOUS_CREDENTIAL));
+    await coordinator.request(UNDERSTUDY_OFFER);
+    await coordinator.next(UNDERSTUDY_OFFER, () => Promise.resolve(PREVIOUS_CREDENTIAL));
     await coordinator.cancel();
 
     expect(values[PAIRING_CLAIM_KEY]).toBeUndefined();
@@ -225,15 +277,15 @@ describe("PairingClaimCoordinator", () => {
     const restarted = new PairingClaimCoordinator(storage);
 
     await expect(
-      restarted.next(OFFER, () => Promise.resolve(PREVIOUS_CREDENTIAL)),
+      restarted.next(UNDERSTUDY_OFFER, () => Promise.resolve(PREVIOUS_CREDENTIAL)),
     ).resolves.toEqual({
-      offer: OFFER,
+      ...UNDERSTUDY_OFFER,
       claimId: CLAIM_ID,
       previousCredential: PREVIOUS_CREDENTIAL,
     });
     expect(values[PAIRING_CLAIM_KEY]).toEqual(
       expect.objectContaining({
-        version: 3,
+        version: 4,
         active: expect.objectContaining({
           claimId: CLAIM_ID,
           phase: "ready",
@@ -243,11 +295,46 @@ describe("PairingClaimCoordinator", () => {
     );
   });
 
+  it("recovers a version-3 active and queued offer at the original build origin", async () => {
+    const queuedOffer = "f".repeat(43);
+    const queuedClaimId = "g".repeat(43);
+    const { storage } = storageFixture({
+      [PAIRING_CLAIM_KEY]: {
+        version: 3,
+        active: {
+          offer: OFFER,
+          claimId: CLAIM_ID,
+          phase: "dispatched",
+          previousCredential: PREVIOUS_CREDENTIAL,
+        },
+        queued: { offer: queuedOffer, claimId: queuedClaimId },
+        stopRequested: false,
+      },
+    });
+    const restarted = new PairingClaimCoordinator(storage);
+    const claim = await restarted.next(null, async () => RECOVERED_CREDENTIAL);
+    expect(claim).toEqual({
+      ...UNDERSTUDY_OFFER,
+      claimId: CLAIM_ID,
+      previousCredential: PREVIOUS_CREDENTIAL,
+    });
+    if (claim === null) throw new Error("claim not recovered");
+
+    await restarted.complete(claim);
+
+    await expect(restarted.next(null, async () => RECOVERED_CREDENTIAL)).resolves.toEqual({
+      offer: queuedOffer,
+      serviceOrigin: DEFAULT_SERVICE_ORIGIN,
+      claimId: queuedClaimId,
+      previousCredential: RECOVERED_CREDENTIAL,
+    });
+  });
+
   it("preserves a dispatched claim through Stop All and replays its exact proof", async () => {
     const { values, storage } = storageFixture();
     const coordinator = new PairingClaimCoordinator(storage);
-    await coordinator.request(OFFER);
-    const original = await coordinator.next(OFFER, () =>
+    await coordinator.request(UNDERSTUDY_OFFER);
+    const original = await coordinator.next(UNDERSTUDY_OFFER, () =>
       Promise.resolve(PREVIOUS_CREDENTIAL),
     );
     if (original === null) throw new Error("claim not prepared");
@@ -271,15 +358,15 @@ describe("PairingClaimCoordinator", () => {
   it("does not let a duplicate dispatched offer undo Stop All", async () => {
     const { storage } = storageFixture();
     const coordinator = new PairingClaimCoordinator(storage);
-    await coordinator.request(OFFER);
-    const original = await coordinator.next(OFFER, () =>
+    await coordinator.request(UNDERSTUDY_OFFER);
+    const original = await coordinator.next(UNDERSTUDY_OFFER, () =>
       Promise.resolve(PREVIOUS_CREDENTIAL),
     );
     if (original === null) throw new Error("claim not prepared");
     await coordinator.markDispatched(original);
     await coordinator.cancel();
 
-    await coordinator.request(OFFER);
+    await coordinator.request(UNDERSTUDY_OFFER);
 
     await expect(coordinator.disposition(original)).resolves.toEqual({
       allowHosting: false,
@@ -291,14 +378,14 @@ describe("PairingClaimCoordinator", () => {
   it("recovers a dispatched rotation before proving a queued offer", async () => {
     const { values, storage } = storageFixture();
     const coordinator = new PairingClaimCoordinator(storage);
-    await coordinator.request(OFFER);
-    const original = await coordinator.next(OFFER, () =>
+    await coordinator.request(UNDERSTUDY_OFFER);
+    const original = await coordinator.next(UNDERSTUDY_OFFER, () =>
       Promise.resolve(PREVIOUS_CREDENTIAL),
     );
     if (original === null) throw new Error("claim not prepared");
     await coordinator.markDispatched(original);
 
-    const nextOffer = "f".repeat(43);
+    const nextOffer = { ...UNDERSTUDY_OFFER, offer: "f".repeat(43) };
     await coordinator.request(nextOffer);
 
     await expect(coordinator.disposition(original)).resolves.toEqual({
@@ -314,7 +401,7 @@ describe("PairingClaimCoordinator", () => {
           phase: "dispatched",
           previousCredential: PREVIOUS_CREDENTIAL,
         }),
-        queued: expect.objectContaining({ offer: nextOffer }),
+        queued: expect.objectContaining(nextOffer),
       }),
     );
 
@@ -324,28 +411,61 @@ describe("PairingClaimCoordinator", () => {
     );
     expect(promoted).toEqual(
       expect.objectContaining({
-        offer: nextOffer,
+        ...nextOffer,
         previousCredential: RECOVERED_CREDENTIAL,
       }),
     );
   });
 
+  it("preserves the origin and retry identity of separate claims for identical offers", async () => {
+    const { storage } = storageFixture();
+    const coordinator = new PairingClaimCoordinator(storage);
+    await coordinator.request(UNDERSTUDY_OFFER);
+    const dispatched = await coordinator.next(UNDERSTUDY_OFFER, async () => PREVIOUS_CREDENTIAL);
+    if (dispatched === null) throw new Error("claim not prepared");
+    await coordinator.markDispatched(dispatched);
+
+    const scpOffer = { offer: OFFER, serviceOrigin: SCP_ORIGIN };
+    await coordinator.request(scpOffer);
+    const restarted = new PairingClaimCoordinator(storage);
+    const getCredential = vi.fn(async (_origin: string) => undefined);
+    await expect(restarted.next(scpOffer, getCredential)).resolves.toEqual(dispatched);
+    expect(getCredential).not.toHaveBeenCalled();
+    await restarted.complete(dispatched);
+
+    const promoted = await restarted.next(scpOffer, getCredential);
+    expect(promoted).toEqual({
+      ...scpOffer,
+      claimId: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      previousCredential: undefined,
+    });
+    expect(getCredential).toHaveBeenCalledWith(SCP_ORIGIN);
+    if (promoted === null) throw new Error("queued claim not prepared");
+    expect(promoted.claimId).not.toBe(dispatched.claimId);
+    await restarted.markDispatched(promoted);
+
+    const recovered = new PairingClaimCoordinator(storage);
+    await expect(recovered.next(null, getCredential)).resolves.toEqual(promoted);
+    expect(getCredential).toHaveBeenCalledOnce();
+  });
+
   it("does not let an obsolete completion remove a replacement", async () => {
     const { storage } = storageFixture();
     const coordinator = new PairingClaimCoordinator(storage);
-    await coordinator.request(OFFER);
-    const obsolete = await coordinator.next(OFFER, () =>
+    await coordinator.request(UNDERSTUDY_OFFER);
+    const obsolete = await coordinator.next(UNDERSTUDY_OFFER, () =>
       Promise.resolve(PREVIOUS_CREDENTIAL),
     );
     if (obsolete === null) throw new Error("claim not prepared");
-    await coordinator.request("f".repeat(43));
+    const replacement = { ...UNDERSTUDY_OFFER, offer: "f".repeat(43) };
+    await coordinator.request(replacement);
 
     await expect(coordinator.complete(obsolete)).resolves.toBe(false);
     await expect(
-      coordinator.next("f".repeat(43), () => Promise.resolve(RECOVERED_CREDENTIAL)),
+      coordinator.next(replacement, () => Promise.resolve(RECOVERED_CREDENTIAL)),
     ).resolves.toEqual(
       expect.objectContaining({
-        offer: "f".repeat(43),
+        ...replacement,
         previousCredential: RECOVERED_CREDENTIAL,
       }),
     );
@@ -354,10 +474,10 @@ describe("PairingClaimCoordinator", () => {
   it("does not let a stale scheduler consume the newest queued offer", async () => {
     const { storage } = storageFixture();
     const coordinator = new PairingClaimCoordinator(storage);
-    const staleOffer = "f".repeat(43);
-    const latestOffer = "e".repeat(43);
-    await coordinator.request(OFFER);
-    const dispatched = await coordinator.next(OFFER, () =>
+    const staleOffer = { ...UNDERSTUDY_OFFER, offer: "f".repeat(43) };
+    const latestOffer = { ...UNDERSTUDY_OFFER, offer: "e".repeat(43) };
+    await coordinator.request(UNDERSTUDY_OFFER);
+    const dispatched = await coordinator.next(UNDERSTUDY_OFFER, () =>
       Promise.resolve(PREVIOUS_CREDENTIAL),
     );
     if (dispatched === null) throw new Error("claim not prepared");
@@ -376,7 +496,7 @@ describe("PairingClaimCoordinator", () => {
       coordinator.next(latestOffer, () => Promise.resolve(RECOVERED_CREDENTIAL)),
     ).resolves.toEqual(
       expect.objectContaining({
-        offer: latestOffer,
+        ...latestOffer,
         previousCredential: RECOVERED_CREDENTIAL,
       }),
     );

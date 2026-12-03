@@ -44,6 +44,30 @@ describe("store release gate", () => {
     expect(() => validateStoreManifest(manifest, "0.2.0")).toThrow(/pinned/);
   });
 
+  it.each(["host_permissions", "externally_connectable"])("requires the exact store allowlist in %s", (field) => {
+    for (const matches of [
+      ["https://understudy.proofof.tech/*"],
+      ["https://browser.nomixhq.com/*"],
+      [...storeManifest().host_permissions, "https://staging.understudy.proofof.tech/*"],
+      ["<all_urls>"],
+    ]) {
+      const manifest = storeManifest();
+      manifest[field] = field === "host_permissions" ? matches : { matches };
+      expect(() => validateStoreManifest(manifest, "0.2.0", true)).toThrow(/network origins/);
+    }
+  });
+
+  it("preserves opt-in verification of the 0.1.2 pairing manifest", () => {
+    const manifest = {
+      ...storeManifest(),
+      version: "0.1.2",
+      host_permissions: ["https://understudy.proofof.tech/*"],
+      externally_connectable: undefined,
+    };
+    expect(() => validateStoreManifest(manifest, "0.1.2", true)).not.toThrow();
+    expect(() => validateStoreManifest(manifest, "0.1.2")).toThrow(/network origins/);
+  });
+
   it("rejects unsafe, duplicate, and symlinked store entries", async () => {
     expect(() => validateZipEntries(["../manifest.json"])).toThrow(/unsafe/);
     expect(() => validateZipEntries(["manifest.json", "manifest.json"])).toThrow(
@@ -63,13 +87,14 @@ async function temporaryDirectory() {
 }
 
 function storeManifest() {
+  const matches = ["https://understudy.proofof.tech/*", "https://browser.nomixhq.com/*"];
   return {
     name: "Understudy Beta",
     version: "0.2.0",
     homepage_url: "https://understudy.proofof.tech/dashboard",
-    host_permissions: ["https://understudy.proofof.tech/*"],
+    host_permissions: [...matches],
     externally_connectable: {
-      matches: ["https://understudy.proofof.tech/*"],
+      matches: [...matches],
     },
   };
 }
