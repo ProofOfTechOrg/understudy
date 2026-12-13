@@ -1659,6 +1659,67 @@ describe("CdpSession page_request", () => {
   });
 });
 
+describe("CdpSession click safety", () => {
+  async function clickWithHit(scale: number, frameSrc?: string) {
+    const sendCommand = stubActionBrowser();
+    sendCommand.mockImplementation(async (_target, method: string, params) => {
+      const response = liveRefResponse(method, params);
+      if (method === "Accessibility.getPartialAXTree") {
+        const { nodes } = response as Protocol.Accessibility.GetPartialAXTreeResponse;
+        nodes[0]!.role = { type: "role", value: "button" };
+      }
+      if (method === "DOM.describeNode") {
+        const { node } = response as Protocol.DOM.DescribeNodeResponse;
+        node.nodeName = "DIV";
+        node.localName = "div";
+        node.attributes = [];
+      }
+      if (method === "DOM.getBoxModel") {
+        return { model: { content: [0, 0, 10, 0, 10, 10, 0, 10] } };
+      }
+      if (method === "Page.getLayoutMetrics") {
+        return { cssVisualViewport: { pageX: 0, pageY: 0, scale } };
+      }
+      if (method === "DOM.getNodeForLocation") {
+        return { frameId: "frame-1", backendNodeId: frameSrc === undefined ? 42 : 43 };
+      }
+      if (method === "DOM.resolveNode") {
+        return { object: { objectId: String(params.backendNodeId) } };
+      }
+      if (method === "Runtime.callFunctionOn" && params.arguments === undefined) {
+        const probe = new Function(`return (${params.functionDeclaration});`)();
+        const hit = params.objectId === "43" ? { localName: "iframe", src: frameSrc } : { localName: "div" };
+        return { result: { value: probe.call(hit) } };
+      }
+      return response;
+    });
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    const ref = testRef(0, 1);
+    seedTestRefs(session, [[ref, 42]], { role: "button" });
+    const result = await session.click("click", ref);
+    const pressed = sendCommand.mock.calls.some(([, method, params]) =>
+      method === "Input.dispatchMouseEvent" && params?.type === "mousePressed");
+    return { result, pressed };
+  }
+
+  it.each([
+    ["https://embed.example/widget", "target_changed"],
+    ["https://www.paypal.com/widget", "payment_refused"],
+  ])("refuses a nested cross-origin iframe hit for %s", async (src, reason) => {
+    const { result, pressed } = await clickWithHit(1, src);
+
+    expect(result).toMatchObject({ ok: false, reason });
+    expect(pressed).toBe(false);
+  });
+
+  it("refuses a press while the visual viewport is pinch-zoomed", async () => {
+    const { result, pressed } = await clickWithHit(1.5);
+
+    expect(result).toMatchObject({ ok: false, reason: "target_changed" });
+    expect(pressed).toBe(false);
+  });
+});
+
 describe("CdpSession OOPIF routing", () => {
   it("initializes nested iframe sessions and routes ref validation and actions through them", async () => {
     const sendCommand = vi.fn(

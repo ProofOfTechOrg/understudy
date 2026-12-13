@@ -996,14 +996,6 @@ export class CdpSession {
     }, debuggerSessionId);
   }
 
-  private async dispatchClick(
-    backendNodeId: number,
-    debuggerSessionId?: string,
-  ): Promise<void> {
-    const point = await this.prepareClick(backendNodeId, debuggerSessionId);
-    await this.dispatchPreparedClick(point.viewportPoint, debuggerSessionId);
-  }
-
   private focus(
     backendNodeId: number,
     debuggerSessionId?: string,
@@ -1118,13 +1110,32 @@ export class CdpSession {
         const failure = await this.probeInputTarget(objectId, "activate", sessionId, false, expectedObjectId);
         if (failure === "payment_refused") return failure;
         if (!sameFrame || record.generation !== this.generation) return "target_changed";
+        if (expectedObjectId !== undefined) {
+          const { result } = await this.sendInSession<Protocol.Runtime.CallFunctionOnResponse>(
+            "Runtime.callFunctionOn", {
+              objectId,
+              functionDeclaration: `function () {
+                switch (this.localName) {
+                  case "iframe": case "frame": case "embed": return this.src;
+                  case "object": return this.data;
+                  default: return null;
+                }
+              }`,
+              returnByValue: true,
+            }, sessionId,
+          );
+          const src = result?.value;
+          if (src !== null) {
+            return typeof src === "string" && isPaymentProviderFrame(src) ? "payment_refused" : "target_changed";
+          }
+        }
         if (failure !== undefined) return failure;
         const { cssVisualViewport: viewport } = await this.sendInSession<Protocol.Page.GetLayoutMetricsResponse>(
           "Page.getLayoutMetrics", undefined, sessionId,
         );
         if (record.generation !== this.generation ||
           viewport.pageX !== point.viewport.pageX || viewport.pageY !== point.viewport.pageY ||
-          viewport.scale !== point.viewport.scale || viewport.zoom !== point.viewport.zoom) {
+          point.viewport.scale !== 1 || viewport.scale !== 1 || viewport.zoom !== point.viewport.zoom) {
           return "target_changed";
         }
         return undefined;
