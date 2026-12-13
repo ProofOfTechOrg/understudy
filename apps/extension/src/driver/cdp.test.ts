@@ -1665,7 +1665,7 @@ describe("CdpSession OOPIF routing", () => {
       async (
         target: { tabId: number; sessionId?: string },
         method: string,
-        params?: { backendNodeId?: number },
+        params?: { backendNodeId?: number; x?: number; y?: number },
       ) => {
         if (method === "Page.getFrameTree") {
           return {
@@ -1714,8 +1714,13 @@ describe("CdpSession OOPIF routing", () => {
         if (method === "DOM.getBoxModel") {
           return { model: { content: [0, 0, 10, 0, 10, 10, 0, 10] } };
         }
+        if (method === "Page.getLayoutMetrics") {
+          return { cssVisualViewport: { pageX: 200.25, pageY: 300.75, scale: 1 } };
+        }
         if (method === "DOM.getNodeForLocation") {
-          return { frameId: "child-frame", backendNodeId: 42 };
+          return params?.x === 205 && params?.y === 306
+            ? { frameId: "child-frame", backendNodeId: 42 }
+            : {};
         }
         return liveRefResponse(method, params);
       },
@@ -1770,6 +1775,11 @@ describe("CdpSession OOPIF routing", () => {
     await expect(session.click("click-child", testRef(0, 1))).resolves.toMatchObject({
       ok: true,
     });
+    expect(sendCommand.mock.calls).toContainEqual([
+      { tabId: 7, sessionId: "child-session" },
+      "Input.dispatchMouseEvent",
+      expect.objectContaining({ type: "mousePressed", x: 4.75, y: 5.25 }),
+    ]);
     expect(
       sendCommand.mock.calls
         .filter((call) =>
@@ -1780,6 +1790,7 @@ describe("CdpSession OOPIF routing", () => {
             "DOM.resolveNode",
             "Runtime.callFunctionOn",
             "DOM.getBoxModel",
+            "Page.getLayoutMetrics",
             "DOM.getNodeForLocation",
             "Input.dispatchMouseEvent",
           ].includes(call[1] as string),
