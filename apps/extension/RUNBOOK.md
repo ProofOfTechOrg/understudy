@@ -1,199 +1,185 @@
 <!-- Content type: How-to -->
 
-# Verify unattended sessions in a real Chromium profile
+# Verify the Understudy extension in Chrome
 
-This runbook verifies the production extension against one tenant-dedicated Chrome profile. Automated tests do not prove Chrome focus behavior, paused-popup containment, restart recovery, or a real authenticated website session.
+This runbook covers the protocol-3 extension, pairing, policy reconciliation,
+and owned-window recovery. Use a dedicated Chrome profile. Dismissing Chrome's
+process-wide debugger banner can detach a controlled tab.
 
-## Prepare the operator environment
+## Automated gate
 
-Before you start:
-
-- Use Chrome 125 or newer
-- Create or designate a profile used by one tenant only
-- Configure Chrome startup to **New Tab**, not **Continue where you left off**
-- Log into the required sites and complete Multi-Factor Authentication (MFA) or CAPTCHA
-- Keep the machine, Chrome, and network awake
-- Do not open DevTools on a controlled tab
-- Do not click the debugger banner’s detach control
-
-Two sessions in one profile share cookies, local storage, IndexedDB, and browser extensions. Use separate profiles when the sessions require different browser identities.
-
-## Build and load the extension
-
-From the repository root:
+From the repository root, with Node 22 or newer:
 
 ```bash
-pnpm --filter @understudy/protocol build
-pnpm --filter @understudy/extension typecheck
-pnpm --filter @understudy/extension test
-pnpm --filter @understudy/extension build
+pnpm typecheck
+pnpm test
+pnpm build
+pnpm --filter @understudy/extension test:e2e
+pnpm --filter @understudy/extension build:staging
+pnpm --filter @understudy/extension verify:staging-build
+pnpm --filter @understudy/extension build:store
+pnpm --filter @understudy/extension zip:store
 ```
 
-Then:
+`test:e2e` validates the store manifest and loads the internal E2E build in local Chrome.
+It configures hosting through the side panel and exercises bounded
+semantic discovery across large pages, frames, and shadow DOM.
 
-1. Open `chrome://extensions`
-2. Enable **Developer mode**
-3. Select **Load unpacked**
-4. Choose `apps/extension/.output/chrome-mv3/`
-5. Approve debugger, tabs, storage, alarms, and host permissions
+## Release a protocol change
 
-Use this production build. Do not use WXT development mode for acceptance.
+1. Merge the Understudy protocol change to `dev`.
+2. Deploy the matching protocol fork to the hosted Smart Compliance Platform
+   (SCP) browser gateway.
+3. Promote Understudy's release commit from `dev` to `master`.
+4. Submit the store ZIP for that commit and record it once Chrome Web Store
+   publishes it. Follow [the store submission procedure](WEBSTORE.md).
 
-## Enroll one device
+Expect `master`’s Deploy run to fail at `verify:store-release` until you promote the store record to `published`.
 
-Provision a device UUID and credential in the backend’s `DEVICE_TOKENS` secret. Store only the credential’s SHA-256 digest in that mapping.
+## Verify semantic discovery
 
-Open the extension side panel and enter:
+1. Confirm `device_hello` advertises `semantic-elements-v1` before enabling the
+   new MCP tools for a canary.
+2. Capture the default viewport-interactive snapshot. It must return at most 80
+   descriptors and 32 KiB, even on the 10,000-element fixture.
+3. Find the late offscreen target by exact label. The result must not emit the
+   intervening fixture text.
+4. Inspect the target and continue the original cursor. Both operations must
+   preserve snapshot ID, generation, and refs without a full capture.
+5. Find targets inside a same-process iframe, a cross-origin OOPIF, and open
+   shadow DOM. An unresolved child frame must produce partial coverage and a
+   bounded placeholder.
+6. Trigger the fixture's custom click handler, then request `changesOnly`. The
+   same loader, URL, and frame topology must produce a structured delta; a
+   navigation must return a normal snapshot with `delta.applied: false`.
+7. Replace or rename a retained target. The old ref must return a fixed stale or
+   target-changed reason and must never dispatch to a replacement.
+8. Evict the extension worker. Old cursors must return `cursor_expired`; old
+   refs must not revive from the persisted generation.
+9. Confirm editable and password values never appear in
+   protocol events, WSS, MCP output, logs, journals, storage, or analytics.
 
-1. The backend HTTPS origin
-2. The device UUID
-3. The raw device credential
-4. One exact allowed origin per line
-5. **Enable unattended hosting**
+## Load the release build
 
-Select **Save enrollment**. The status must become `connected`.
+1. Build with `pnpm --filter @understudy/extension build:store`.
+2. Open `chrome://extensions`, enable Developer mode, and choose Load unpacked.
+3. Select `apps/extension/.output/chrome-mv3-store/`.
+4. Confirm the manifest requests the expected debugger, storage, alarms, and
+   side-panel permissions. Check that both host permissions and external
+   message matches contain exactly `https://understudy.proofof.tech/*` and
+   `https://browser.nomixhq.com/*`.
 
-Confirm the device through the caller API:
+Do not use WXT development mode for release acceptance.
+
+## Verify staging pairing
+
+Use the pinned staging build to test hosted changes before store submission:
+
+1. Build with `pnpm --filter @understudy/extension build:staging`.
+2. Run `pnpm --filter @understudy/extension verify:staging-build`.
+3. Load `apps/extension/.output/chrome-mv3-staging/` through `chrome://extensions`.
+4. Confirm Chrome reports extension ID `ebpcldlibljfjhcfknagjcdmhggeknfc`.
+5. Sign in at `https://staging.understudy.proofof.tech/dashboard` and pair the browser.
+6. Confirm the extension rejects pairing messages from either production host
+   and from loopback. On staging, verify that a fragment on the exact pairing
+   page is accepted and that a query or trailing slash is refused.
+7. Verify hosted control, OAuth, Model Context Protocol (MCP), dashboard, privacy, and side-panel links remain on staging.
+
+The staging extension retains internal controls and broad host permissions. Do not submit it to the Chrome Web Store.
+
+## Pair and reconcile policy
+
+1. Sign in at `https://understudy.proofof.tech/dashboard`.
+2. Set the default general origins. An empty default is valid but cannot open a
+   session.
+3. Select **Pair this browser**. The dashboard must send a one-time offer
+   directly to the extension; no offer appears in a URL or copy field.
+4. Confirm the side panel reports the device label, online state, policy
+   version, and zero owned windows.
+5. Add an exact origin. It must remain unavailable until the extension
+   acknowledges the new version, then become available without re-pairing.
+6. Remove an origin used by a controlled tab. The backend must fence the lease,
+   terminalize the session, and push the narrower policy immediately.
+7. Replay or alter the pairing offer and try it from an unlisted origin. Each
+   must fail. Re-pair with Understudy and verify that the device credential
+   rotates and the previous credential stops working.
+
+## Verify SCP pairing
+
+1. In the SCP console, create a pairing offer. Open the link in the Chrome
+   profile with the store extension installed.
+2. Confirm the gateway page at `https://browser.nomixhq.com/dashboard/pair`
+   removes the fragment from the current history entry and pairs the extension.
+3. Restart Chrome and verify that the same device reconnects to the SCP gateway.
+
+## Exercise lifecycle convergence
+
+Use two sessions to reach the default capacity and verify profile and origin
+collisions independently.
+
+- After a control-socket interruption, the device becomes `recovering` at 75
+  seconds and the sessions remain pollable.
+- At 90 seconds, sessions become `suspended` and capacity is reclaimed. Their
+  profile and origin collisions still apply.
+- A same-browser-epoch inventory can recover the exact assignment.
+- A new browser epoch adopts by incrementing the lease fence only when current
+  capacity, profile, and policy permit it.
+- Failed adoption terminalizes the old session as `lost`.
+- After 15 minutes suspended, the lease becomes `lost` and exact orphan cleanup
+  is sent.
+
+Create a controlled window, terminate the extension worker immediately after
+Chrome creates it, then wake the worker. The `storage.session` checkpoint and
+content-free `storage.local` recovery mirror must contain the browser epoch,
+IDs, and full lease fence before the runtime assignment. Recovery may close
+registered unowned windows and server-reported exact orphans, but it must not
+close an ordinary restored tab.
+
+Then exit Chrome completely so `storage.session` is cleared, reopen the same
+profile, and wake the extension. It must reconstruct the exact assignment and
+owned-window registry from the local recovery mirror without closing the owned
+window or adopting an ordinary restored tab.
+
+For attended mode, detach deliberately and through Chrome's debugger banner.
+The extension must send the current attachment UUID and tab ID. The backend
+enters `idle`, clears browser data, tabs, URL, and dialogs, and ignores a stale
+detach from an older attachment. Socket loss remains `detached`.
+
+## Network-blip diagnosis
+
+Run `scripts/network-blip-harness.sh` from the repository root. The credential
+file and evidence JSONL must be absolute paths outside Git and mode `0600`.
+Set the three required environment variables shown below and confirm no
+production soak is active. The harness asks for `BREAK` immediately before
+changing firewall or Tailscale state and restores state through traps.
+
+Required baseline cases remain:
 
 ```bash
-curl --fail-with-body \
-  -H 'Authorization: Bearer caller_token_here' \
-  https://understudy.example/v1/devices
+UNDERSTUDY_DEVICE_ID='<device-uuid>' \
+UNDERSTUDY_TEST_ORIGIN='https://allowed.example' \
+UNDERSTUDY_SOAK_CONFIRMED_INACTIVE=yes \
+scripts/network-blip-harness.sh a 60 /absolute/credential.json /absolute/test-a-60.jsonl
+
+UNDERSTUDY_DEVICE_ID='<device-uuid>' \
+UNDERSTUDY_TEST_ORIGIN='https://allowed.example' \
+UNDERSTUDY_SOAK_CONFIRMED_INACTIVE=yes \
+scripts/network-blip-harness.sh a 120 /absolute/credential.json /absolute/test-a-120.jsonl
+
+UNDERSTUDY_DEVICE_ID='<device-uuid>' \
+UNDERSTUDY_TEST_ORIGIN='https://allowed.example' \
+UNDERSTUDY_SOAK_CONFIRMED_INACTIVE=yes \
+scripts/network-blip-harness.sh b 30 /absolute/credential.json /absolute/test-b-30.jsonl
 ```
 
-Done means the response reports the device online with capacity 2, usage 0, current browser and extension versions, and a recent `lastSeenAt`.
+Do not add a secondary control origin. Use the result table in
+`docs/network-blip-rollout-handoff.md` to select any retry change.
 
-## Create two isolated runtimes
+## Acceptance record
 
-Use disjoint origin sets and different profile keys:
+Record the source SHA, extension version, browser version, device ID, policy
+version, session/lease fences, observed timestamps, and fixed outcome enums.
+Keep raw credentials and raw outage evidence outside Git.
 
-```bash
-curl --fail-with-body \
-  -X POST \
-  -H 'Authorization: Bearer caller_token_here' \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: 00000000-0000-4000-8000-000000000011' \
-  --data '{"mode":"unattended","allowedOrigins":["https://one.example"],"profileStateKey":"account_one"}' \
-  https://understudy.example/v1/sessions
-```
-
-Repeat with another UUID, `https://two.example`, and `account_two`.
-
-Done means:
-
-- Each response reaches `connected`, either immediately or through status polling
-- Chrome contains two extension-owned tabs
-- Each session status reports one tab only
-- `GET /v1/devices` reports usage 2
-
-Create a third session. It must fail with `429`.
-
-Try an overlapping origin and then a reused profile key. Each must fail with `409`.
-
-## Verify command routing
-
-Send concurrent reads to both session IDs. Confirm each result reports only its session-owned tab.
-
-Send input actions to both sessions. Confirm text and clicks never cross tabs. If inactive-tab `Input.*` fails or targets the wrong tab, stop rollout and add the planned profile-wide focus mutex for input operations.
-
-For one session:
-
-1. Navigate within its allowed origin and confirm success
-2. Trigger a redirect to another origin and confirm rejection
-3. Trigger JavaScript top-level navigation to another origin and confirm rejection
-4. Open a popup and confirm Chrome closes it before its first request
-5. Load a cross-origin image or frame and confirm it still works
-
-Paused-popup containment is a release gate. Do not weaken the exact-origin boundary if the production build cannot prove it.
-
-## Verify one-slot cleanup
-
-Delete one session:
-
-```bash
-curl --fail-with-body \
-  -X DELETE \
-  -H 'Authorization: Bearer caller_token_here' \
-  https://understudy.example/v1/sessions/session_id_here
-```
-
-Poll status if DELETE returns `202`.
-
-Done means Chrome closes exactly one leased tab, the other session remains functional, and device usage becomes 1.
-
-## Evict the service worker
-
-Open the extension’s service-worker inspection page from `chrome://extensions` and stop the worker. Do not inspect a controlled tab.
-
-Wake the extension by reopening the side panel or sending a command.
-
-Done means:
-
-- The same browser epoch restores assignments from session storage
-- The extension does not create duplicate tabs
-- A completed unacknowledged result replays
-- Unrelated tabs remain untouched
-
-## Restart Chrome
-
-Close and reopen Chrome within 90s. This is a deliberate destructive acceptance step for active browser execution.
-
-Done means:
-
-- Each still-live lease receives a fresh blank tab
-- Tab IDs, attachment generations, and accessibility refs change
-- No prior URL is restored
-- Restored ordinary tabs remain uncontrolled and open
-- Session status reports reconciliation
-- New writes remain blocked until DELETE and new session creation
-
-## Verify an ambiguous write
-
-Use a non-production test action with an observable idempotent marker. Stop Chrome after the write starts but before the result acknowledgement.
-
-Done means command polling returns `command_outcome_unknown`, `safeToRetry` is false, and the backend blocks further writes for that session. The extension must never execute that granted payload again.
-
-## Rotate the device credential
-
-Add the new credential digest with a higher `credentialVersion`, update the extension enrollment, then remove the old digest.
-
-Done means the old control socket closes, old tickets fail, the new credential reconnects, and no replayed ticket replaces the authoritative socket.
-
-## Run the 24-hour soak
-
-Create a read-only unattended session. Send a valid read less than every 2 hours to refresh idle expiry.
-
-During the soak:
-
-- Confirm the session expires at its exact 24-hour hard deadline despite activity
-- Confirm another idle session expires after 2 hours without a valid command
-- Compare Durable Object requests and duration before and after
-- Confirm billed duration scales with handler execution, not lease wall time
-- Confirm no unknown-write surprise, duplicate tab, or leaked capacity
-
-## Verify attended compatibility
-
-Use the side panel’s attended section:
-
-1. Enter the legacy session WebSocket URL
-2. Open the intended user-owned tab
-3. Select **Attach active tab**
-4. Run a snapshot and one approved test action
-5. Select **Detach tab**
-
-Done means the command path negotiates protocol 2 after attachment, reports only that tab, and detaching leaves the tab open.
-
-## Record the release decision
-
-Enable additional tenants only when all conditions hold:
-
-- Two controlled tabs route reads and inputs correctly
-- Capacity, origin, and profile collisions fail with the expected statuses
-- Redirect and popup containment hold
-- Service-worker and browser restart behavior matches this runbook
-- Credential rotation fences the predecessor
-- The 24-hour and 2-hour expiries hold
-- Durable Object duration does not scale with lease wall time
-- No granted write executes twice
-
-On failure, disable new leases, close or terminalize active leases and granted commands, and roll back application code. Keep migration `v2`.
+Release only when automated checks pass, the physical-window negative paths
+pass in real Chrome, and all three independent review lanes are clean.

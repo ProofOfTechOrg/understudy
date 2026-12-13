@@ -8,8 +8,12 @@ const CONFIG: ProfileConfig = {
   deviceId: "00000000-0000-4000-8000-000000000001",
   deviceCredential: "old-credential",
   originPolicy: ["https://app.example"],
+  policyVersion: 1,
 };
 const EPOCH = "browser-epoch-1";
+const UNDERSTUDY_ORIGIN = "https://understudy.proofof.tech";
+const SCP_ORIGIN = "https://browser.nomixhq.com";
+const STORE_SERVICE_ORIGINS = [UNDERSTUDY_ORIGIN, SCP_ORIGIN];
 
 type Listener = (event: Event & { code?: number; data?: unknown }) => void;
 
@@ -66,6 +70,7 @@ interface BrowserFixture {
   localArea: ReturnType<typeof storageArea>;
   sessionArea: ReturnType<typeof storageArea>;
   removeTab: ReturnType<typeof vi.fn>;
+  removeWindow: ReturnType<typeof vi.fn>;
   getTab: ReturnType<typeof vi.fn>;
   createWindow: ReturnType<typeof vi.fn>;
 }
@@ -81,6 +86,7 @@ function installBrowser(
   const localArea = storageArea(local);
   const sessionArea = storageArea(session);
   const removeTab = vi.fn(async () => {});
+  const removeWindow = vi.fn(async () => {});
   const getTab = vi.fn(async (tabId: number) => ({
     id: tabId,
     url: "about:blank",
@@ -88,16 +94,29 @@ function installBrowser(
     active: false,
   }));
   const createWindow = vi.fn();
+  const attachedTabs = new Set<number>();
   vi.stubGlobal("browser", {
     storage: { local: localArea, session: sessionArea },
-    runtime: { getManifest: () => ({ version: "0.1.0" }) },
+    runtime: {
+      getManifest: () => ({ version: "0.1.0" }),
+      getURL: (path: string) => new URL(path, "chrome-extension://understudy/").toString(),
+    },
     debugger: {
-      getTargets: vi.fn(async () => []),
-      attach: vi.fn(async () => {}),
-      detach: vi.fn(async () => {}),
+      attach: vi.fn(async (target: { tabId: number }) => {
+        attachedTabs.add(target.tabId);
+      }),
+      detach: vi.fn(async (target: { tabId: number }) => {
+        attachedTabs.delete(target.tabId);
+      }),
       sendCommand: vi.fn(
-        async (_target: unknown, method: string) =>
-          method === "Page.getFrameTree"
+        async (target: { tabId: number }, method: string) => {
+          if (
+            method === "Page.getFrameTree" &&
+            !attachedTabs.has(target.tabId)
+          ) {
+            throw new Error("debugger is not attached");
+          }
+          return method === "Page.getFrameTree"
             ? {
                 frameTree: {
                   frame: {
@@ -107,11 +126,20 @@ function installBrowser(
                   },
                 },
               }
-            : {},
+            : {};
+        },
       ),
     },
-    tabs: { remove: removeTab, get: getTab },
-    windows: { create: createWindow },
+    tabs: {
+      remove: removeTab,
+      get: getTab,
+      update: vi.fn(async (tabId: number) => ({ id: tabId, url: "about:blank" })),
+    },
+    windows: {
+      create: createWindow,
+      remove: removeWindow,
+      getAll: vi.fn(async () => [{ id: 3 }]),
+    },
   });
   return {
     local,
@@ -119,6 +147,7 @@ function installBrowser(
     localArea,
     sessionArea,
     removeTab,
+    removeWindow,
     getTab,
     createWindow,
   };
@@ -149,6 +178,8 @@ function ticketResponse(
   json: () => Promise<unknown> = async () => ({
     ticket: crypto.randomUUID(),
     websocketPath: "/agents/device/device",
+    allowedOrigins: ["https://app.example"],
+    policyVersion: 1,
   }),
 ): Response {
   return {
@@ -180,6 +211,26 @@ afterEach(() => {
 });
 
 describe("ProfileClient generation fencing", () => {
+  it("migrates a protocol-2 profile without rotating its device identity", async () => {
+    const legacy = persistedConfig(CONFIG);
+    delete legacy.policyVersion;
+    const fixture = installBrowser({
+      local: legacy,
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
+
+    const client = new ProfileClient();
+    await client.start();
+
+    expect(client.publicConfig()).toMatchObject({
+      deviceId: CONFIG.deviceId,
+      policyVersion: 1,
+    });
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBe(CONFIG.deviceCredential);
+    expect(fixture.local.policyVersion).toBe(1);
+  });
+
   it("does not construct a socket when disable supersedes a pending ticket fetch", async () => {
     installBrowser();
     let resolveFetch!: (response: Response) => void;
@@ -255,6 +306,25 @@ describe("ProfileClient generation fencing", () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
     await vi.advanceTimersByTimeAsync(1);
     expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("abandons a blackholed ticket request and retries from the durable backoff path", async () => {
+    installBrowser();
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockResolvedValue(ticketResponse());
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ProfileClient();
+
+    const configuring = client.configure(CONFIG);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(15_000);
+    await configuring;
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
   it("treats permanent ticket errors and replacement close as terminal", async () => {
@@ -337,6 +407,334 @@ describe("ProfileClient generation fencing", () => {
     expect(fixture.local.deviceCredential).toBe("replacement-credential");
     expect(fixture.local["understudy:controlBlock"]).toBeNull();
     expect(client.currentStatus()).toBe("connecting");
+  });
+
+  it("rotates a live device credential without releasing its assignments", async () => {
+    const assignment = {
+      sessionId: "session-rotation",
+      leaseId: "lease-rotation",
+      leaseEpoch: 1,
+      browserEpoch: EPOCH,
+      allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
+      tabId: 7,
+      windowId: 3,
+    };
+    const fixture = installBrowser({
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    fixture.createWindow.mockResolvedValue({ id: 3, tabs: [{ id: 7 }] });
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => ticketResponse(),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ProfileClient();
+    await client.configure(CONFIG);
+    const control = FakeWebSocket.instances[0];
+    control?.open();
+    control?.message({
+      type: "provision",
+      sessionId: assignment.sessionId,
+      leaseId: assignment.leaseId,
+      leaseEpoch: assignment.leaseEpoch,
+      browserEpoch: assignment.browserEpoch,
+      allowedOrigins: assignment.allowedOrigins,
+      policyVersion: assignment.policyVersion,
+      sessionTicket: "session-ticket",
+    });
+    await vi.waitFor(() =>
+      expect(control?.sent).toContainEqual(
+        expect.objectContaining({ type: "provisioned", leaseId: assignment.leaseId }),
+      ),
+    );
+    fixture.removeWindow.mockClear();
+
+    const replacement = { ...CONFIG, deviceCredential: "replacement-credential" };
+    await client.configurePaired(replacement, CONFIG.deviceCredential);
+
+    expect(fixture.removeWindow).not.toHaveBeenCalled();
+    expect(client.sessions.assignments()).toEqual([
+      expect.objectContaining({ leaseId: assignment.leaseId }),
+    ]);
+    expect(client.sessions.closureOutbox()).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toEqual({
+      authorization: "Bearer replacement-credential",
+      "content-type": "application/json",
+    });
+    expect(fixture.local.deviceCredential).toBe("replacement-credential");
+    expect(fixture.local["understudy:stagedProfile"]).toBeNull();
+  });
+
+  it("reconciles retained assignments to a newer policy during credential rotation", async () => {
+    const assignment = {
+      sessionId: "session-policy-rotation",
+      leaseId: "lease-policy-rotation",
+      leaseEpoch: 1,
+      browserEpoch: EPOCH,
+      allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
+      tabId: 7,
+      windowId: 3,
+    };
+    const fixture = installBrowser({
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    fixture.createWindow.mockResolvedValue({ id: 3, tabs: [{ id: 7 }] });
+    let ticketCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        ticketCount += 1;
+        return ticketResponse(200, async () => ({
+          ticket: crypto.randomUUID(),
+          websocketPath: "/agents/device/device",
+          allowedOrigins: ["https://app.example"],
+          policyVersion: ticketCount,
+        }));
+      }),
+    );
+    const client = new ProfileClient();
+    await client.configure(CONFIG);
+    const control = FakeWebSocket.instances[0];
+    control?.open();
+    control?.message({
+      type: "provision",
+      sessionId: assignment.sessionId,
+      leaseId: assignment.leaseId,
+      leaseEpoch: assignment.leaseEpoch,
+      browserEpoch: assignment.browserEpoch,
+      allowedOrigins: assignment.allowedOrigins,
+      policyVersion: assignment.policyVersion,
+      sessionTicket: "session-ticket",
+    });
+    await vi.waitFor(() =>
+      expect(control?.sent).toContainEqual(
+        expect.objectContaining({ type: "provisioned", leaseId: assignment.leaseId }),
+      ),
+    );
+
+    await client.configurePaired(
+      {
+        ...CONFIG,
+        deviceCredential: "replacement-credential",
+        policyVersion: 2,
+      },
+      CONFIG.deviceCredential,
+    );
+
+    expect(fixture.removeWindow).not.toHaveBeenCalled();
+    expect(client.sessions.assignments()).toEqual([
+      expect.objectContaining({
+        leaseId: assignment.leaseId,
+        policyVersion: 2,
+      }),
+    ]);
+    expect(fixture.local).toEqual(
+      expect.objectContaining({
+        deviceCredential: "replacement-credential",
+        policyVersion: 2,
+      }),
+    );
+  });
+
+  it("does not let an in-flight policy update overwrite a paired replacement", async () => {
+    const fixture = installBrowser({
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
+    const client = new ProfileClient();
+    await client.configure(CONFIG);
+    const control = FakeWebSocket.instances[0];
+    control?.open();
+
+    let releasePolicyWrite!: () => void;
+    const policyWrite = new Promise<void>((resolve) => {
+      releasePolicyWrite = resolve;
+    });
+    const priorSessionWrites = fixture.sessionArea.set.mock.calls.length;
+    fixture.sessionArea.set.mockImplementationOnce(async (values) => {
+      await policyWrite;
+      Object.assign(fixture.session, values);
+    });
+    control?.message({
+      type: "policy_update",
+      policyVersion: 2,
+      allowedOrigins: ["https://app.example"],
+    });
+    await vi.waitFor(() =>
+      expect(fixture.sessionArea.set.mock.calls.length).toBeGreaterThan(
+        priorSessionWrites,
+      ),
+    );
+
+    const replacement = {
+      ...CONFIG,
+      deviceId: "00000000-0000-4000-8000-000000000002",
+      deviceCredential: "fresh-credential",
+    };
+    const replacing = client.configurePaired(
+      replacement,
+      CONFIG.deviceCredential,
+    );
+    releasePolicyWrite();
+    await replacing;
+
+    expect(fixture.local).toEqual(
+      expect.objectContaining({
+        deviceId: replacement.deviceId,
+        deviceCredential: replacement.deviceCredential,
+        policyVersion: replacement.policyVersion,
+      }),
+    );
+    expect(fixture.local["understudy:stagedProfile"]).toBeNull();
+  });
+
+  it("reconnects when a policy transition cannot be persisted", async () => {
+    const fixture = installBrowser({
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    let ticketCount = 0;
+    const fetchMock = vi.fn(async () => {
+      ticketCount += 1;
+      return ticketResponse(200, async () => ({
+        ticket: crypto.randomUUID(),
+        websocketPath: "/agents/device/device",
+        allowedOrigins: ["https://app.example"],
+        policyVersion: ticketCount === 1 ? 1 : 2,
+      }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ProfileClient();
+    await client.configure(CONFIG);
+    const original = FakeWebSocket.instances[0];
+    original?.open();
+    fixture.sessionArea.set.mockRejectedValueOnce(new Error("policy write failed"));
+
+    original?.message({
+      type: "policy_update",
+      policyVersion: 2,
+      allowedOrigins: ["https://app.example"],
+    });
+
+    await vi.waitFor(() => expect(original?.closeCount).toBe(1));
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fixture.local.policyVersion).toBe(2));
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
+  it("rejects a paired rotation that Stop All supersedes", async () => {
+    const fixture = installBrowser({
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
+    const client = new ProfileClient();
+    await client.configure(CONFIG);
+    let releaseProfileWrite!: () => void;
+    const profileWrite = new Promise<void>((resolve) => {
+      releaseProfileWrite = resolve;
+    });
+    const priorProfileWrites = fixture.localArea.set.mock.calls.length;
+    fixture.localArea.set.mockImplementationOnce(async (values) => {
+      await profileWrite;
+      Object.assign(fixture.local, values);
+    });
+
+    const replacement = {
+      ...CONFIG,
+      deviceCredential: "replacement-credential",
+    };
+    const rotating = client.configurePaired(
+      replacement,
+      CONFIG.deviceCredential,
+    );
+    const rotationFailure = rotating.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await vi.waitFor(() =>
+      expect(fixture.localArea.set.mock.calls.length).toBeGreaterThan(
+        priorProfileWrites,
+      ),
+    );
+    const stopping = client.stopAll();
+    releaseProfileWrite();
+
+    expect(await rotationFailure).toEqual(
+      expect.objectContaining({
+        message: "paired profile configuration was superseded",
+      }),
+    );
+    await stopping;
+    expect(fixture.local).toEqual(
+      expect.objectContaining({
+        deviceCredential: "replacement-credential",
+        unattendedEnabled: false,
+      }),
+    );
+    await expect(
+      client.persistedPairingTransition(replacement),
+    ).resolves.toBe("active");
+  });
+
+  it("discards a stale revoked identity before activating its fresh device", async () => {
+    const assignment = {
+      sessionId: "session-revoked-offline",
+      leaseId: "lease-revoked-offline",
+      leaseEpoch: 1,
+      browserEpoch: EPOCH,
+      allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
+      tabId: 7,
+      windowId: 3,
+    };
+    const fixture = installBrowser({
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    fixture.createWindow.mockResolvedValue({ id: 3, tabs: [{ id: 7 }] });
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => ticketResponse(),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ProfileClient();
+    await client.configure(CONFIG);
+    const control = FakeWebSocket.instances[0];
+    control?.open();
+    control?.message({
+      type: "provision",
+      sessionId: assignment.sessionId,
+      leaseId: assignment.leaseId,
+      leaseEpoch: assignment.leaseEpoch,
+      browserEpoch: assignment.browserEpoch,
+      allowedOrigins: assignment.allowedOrigins,
+      policyVersion: assignment.policyVersion,
+      sessionTicket: "session-ticket",
+    });
+    await vi.waitFor(() =>
+      expect(control?.sent).toContainEqual(
+        expect.objectContaining({ type: "provisioned", leaseId: assignment.leaseId }),
+      ),
+    );
+
+    const replacement = {
+      ...CONFIG,
+      deviceId: "00000000-0000-4000-8000-000000000002",
+      deviceCredential: "fresh-credential",
+    };
+    await client.configurePaired(replacement, CONFIG.deviceCredential);
+
+    expect(fixture.removeWindow).toHaveBeenCalledWith(assignment.windowId);
+    expect(client.sessions.assignments()).toEqual([]);
+    expect(client.sessions.closureOutbox()).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toEqual({
+      authorization: "Bearer fresh-credential",
+      "content-type": "application/json",
+    });
+    expect(fixture.local.deviceId).toBe(replacement.deviceId);
+    expect(fixture.local.unattendedEnabled).toBe(true);
+    expect(fixture.local["understudy:stagedProfile"]).toBeNull();
   });
 
   it("completes epoch initialization before a concurrent configure request", async () => {
@@ -424,7 +822,7 @@ describe("ProfileClient generation fencing", () => {
     await Promise.all([starting, stopping]);
 
     expect(client.browserEpoch()).toBe(EPOCH);
-    expect(fixture.removeTab).toHaveBeenCalledWith(assignment.tabId);
+    expect(fixture.removeWindow).toHaveBeenCalledWith(assignment.windowId);
     expect(client.sessions.assignments()).toEqual([]);
     expect(client.sessions.vacatedLeases()).toEqual([]);
     expect(client.sessions.closureOutbox()).toEqual([
@@ -446,6 +844,8 @@ describe("ProfileClient generation fencing", () => {
       ticketResponse(200, async () => ({
         ticket: crypto.randomUUID(),
         websocketPath: "https://attacker.example/agents/device/device",
+        allowedOrigins: ["https://app.example"],
+        policyVersion: 1,
       })),
     );
     vi.stubGlobal("fetch", fetchMock);
@@ -478,7 +878,20 @@ describe("ProfileClient generation fencing", () => {
 
     expect(fixture.local.unattendedEnabled).toBe(false);
     expect(fixture.local["understudy:credentialRevoked"]).toBe(true);
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBeUndefined();
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("treats a rejected installed credential as dead for fresh pairing", async () => {
+    const fixture = installBrowser();
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse(401)));
+    const client = new ProfileClient();
+
+    await client.configure(CONFIG);
+
+    expect(client.currentStatus()).toBe("error");
+    expect(fixture.local["understudy:credentialRevoked"]).toBe(true);
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBeUndefined();
   });
 
   it("releases a provision that finishes after Stop All without acknowledging provision", async () => {
@@ -505,6 +918,7 @@ describe("ProfileClient generation fencing", () => {
       leaseEpoch: 1,
       browserEpoch: EPOCH,
       allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
       sessionTicket: "session-ticket",
     });
     await vi.waitFor(() => expect(fixture.createWindow).toHaveBeenCalledOnce());
@@ -528,7 +942,6 @@ describe("ProfileClient generation fencing", () => {
         browserEpoch: EPOCH,
       }),
     );
-
     expect(hosting?.sent).not.toContainEqual(
       expect.objectContaining({ type: "provisioned" }),
     );
@@ -539,7 +952,7 @@ describe("ProfileClient generation fencing", () => {
     ).toHaveLength(0);
   });
 
-  it("fences a live runtime before disabled profile persistence can fail", async () => {
+  it("clears a profile durably when disabled profile persistence keeps failing", async () => {
     const fixture = installBrowser({
       session: { "understudy:browserEpoch": EPOCH },
     });
@@ -559,6 +972,7 @@ describe("ProfileClient generation fencing", () => {
       leaseEpoch: 1,
       browserEpoch: EPOCH,
       allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
       sessionTicket: "session-ticket",
     });
     await vi.waitFor(() =>
@@ -570,7 +984,14 @@ describe("ProfileClient generation fencing", () => {
       socket.url.includes("/agents/session/"),
     );
     if (sessionSocket === undefined) throw new Error("session socket missing");
-    fixture.localArea.set.mockRejectedValueOnce(new Error("profile write failed"));
+    const setLocal = fixture.localArea.set.getMockImplementation();
+    fixture.localArea.set.mockImplementation(async (values: Record<string, unknown>) => {
+      if ("understudy:durableManagerRecovery" in values) {
+        await setLocal?.(values);
+        return;
+      }
+      throw new Error("profile write failed");
+    });
 
     const stopping = client.stopAll();
 
@@ -578,10 +999,17 @@ describe("ProfileClient generation fencing", () => {
     expect(client.sessions.assignments()).toEqual([
       expect.objectContaining({ cleanupIntent: "release" }),
     ]);
-    await expect(stopping).rejects.toThrow("profile write failed");
-    expect(client.sessions.assignments()).toEqual([
-      expect.objectContaining({ cleanupIntent: "release" }),
-    ]);
+    await expect(stopping).resolves.toBeUndefined();
+    expect(client.sessions.assignments()).toEqual([]);
+    expect(fixture.local.serviceOrigin).toBeUndefined();
+    expect(fixture.local.unattendedEnabled).toBeUndefined();
+
+    const socketCount = FakeWebSocket.instances.length;
+    const restarted = new ProfileClient();
+    await restarted.start();
+    expect(restarted.publicConfig()).toBeNull();
+    expect(restarted.currentStatus()).toBe("disabled");
+    expect(FakeWebSocket.instances).toHaveLength(socketCount);
   });
 
   it("fences replacement work before hashing or profile persistence", async () => {
@@ -604,6 +1032,7 @@ describe("ProfileClient generation fencing", () => {
       leaseEpoch: 1,
       browserEpoch: EPOCH,
       allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
       sessionTicket: "session-ticket",
     });
     await vi.waitFor(() =>
@@ -643,7 +1072,7 @@ describe("ProfileClient generation fencing", () => {
     await configuring;
   });
 
-  it("keeps a credential-revoked runtime fenced when profile persistence fails", async () => {
+  it("retries revocation persistence and completes local teardown", async () => {
     const fixture = installBrowser({
       session: { "understudy:browserEpoch": EPOCH },
     });
@@ -663,6 +1092,7 @@ describe("ProfileClient generation fencing", () => {
       leaseEpoch: 1,
       browserEpoch: EPOCH,
       allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
       sessionTicket: "session-ticket",
     });
     await vi.waitFor(() =>
@@ -679,13 +1109,97 @@ describe("ProfileClient generation fencing", () => {
     control?.message({ type: "credential_revoked" });
 
     await vi.waitFor(() => expect(sessionSocket.closeCount).toBe(1));
-    expect(client.sessions.assignments()).toEqual([
-      expect.objectContaining({ cleanupIntent: "discard" }),
-    ]);
+    await vi.waitFor(() => expect(client.sessions.assignments()).toEqual([]));
+    expect(fixture.local["understudy:credentialRevoked"]).toBe(true);
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBeUndefined();
   });
 });
 
 describe("ProfileClient startup cleanup", () => {
+  it("retries initialization after a startup failure", async () => {
+    const fixture = installBrowser({
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    fixture.localArea.setAccessLevel.mockRejectedValueOnce(
+      new Error("storage unavailable"),
+    );
+    const client = new ProfileClient();
+
+    await expect(client.start()).rejects.toThrow("storage unavailable");
+    await expect(client.start()).resolves.toBeUndefined();
+
+    expect(fixture.localArea.setAccessLevel).toHaveBeenCalledTimes(2);
+    expect(client.currentStatus()).toBe("disabled");
+  });
+
+  it("rejects configuration outside the build-pinned service origins", () => {
+    const fixture = installBrowser();
+    const client = new ProfileClient(
+      undefined,
+      STORE_SERVICE_ORIGINS,
+    );
+
+    expect(() => client.configure(CONFIG)).toThrow(
+      "profile service origin is not allowed in this build",
+    );
+    expect(fixture.localArea.set).not.toHaveBeenCalled();
+  });
+
+  it("discards a persisted profile outside the build-pinned service origins", async () => {
+    const fixture = installBrowser({
+      local: persistedConfig(CONFIG),
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    const fetchMock = vi.fn(async () => ticketResponse());
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ProfileClient(
+      undefined,
+      STORE_SERVICE_ORIGINS,
+    );
+
+    await client.start();
+
+    expect(client.publicConfig()).toBeNull();
+    expect(client.currentStatus()).toBe("disabled");
+    expect(fixture.local.serviceOrigin).toBeUndefined();
+    expect(fixture.local.deviceCredential).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+
+  it("restores an SCP profile and connects through its stored service origin", async () => {
+    installBrowser({
+      local: persistedConfig({ ...CONFIG, serviceOrigin: SCP_ORIGIN }),
+      session: { "understudy:browserEpoch": EPOCH },
+    });
+    const fetchMock = vi.fn(async () => ticketResponse());
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
+
+    await client.start();
+
+    expect(client.publicConfig()).toMatchObject({ serviceOrigin: SCP_ORIGIN });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://browser.nomixhq.com/v1/device/connect-ticket",
+      expect.objectContaining({ method: "POST", redirect: "error" }),
+    );
+    expect(FakeWebSocket.instances[0]?.url).toMatch(
+      /^wss:\/\/browser\.nomixhq\.com\/agents\/device\/device\?ticket=/,
+    );
+  });
+
+  it("offers the current credential as pairing proof only at its own service origin", async () => {
+    installBrowser({
+      local: persistedConfig({ ...CONFIG, serviceOrigin: UNDERSTUDY_ORIGIN }),
+    });
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
+
+    await expect(client.pairingCredential(UNDERSTUDY_ORIGIN))
+      .resolves.toBe(CONFIG.deviceCredential);
+    await expect(client.pairingCredential(SCP_ORIGIN)).resolves.toBeUndefined();
+  });
+
   it("retains and resends a closure until the backend acknowledges its exact fence", async () => {
     const closure = {
       sessionId: "session-closed",
@@ -713,6 +1227,7 @@ describe("ProfileClient startup cleanup", () => {
     await vi.waitFor(() =>
       expect(first?.sent).toContainEqual({ type: "closed", ...closure }),
     );
+    expect(first?.sent).not.toContainEqual(expect.objectContaining({ type: "device_hello" }));
     expect(client.sessions.closureOutbox()).toEqual([closure]);
 
     first?.emit("close", { code: 1006 });
@@ -735,6 +1250,208 @@ describe("ProfileClient startup cleanup", () => {
       ).closedOutbox,
     ).toEqual([]);
     await vi.waitFor(() => expect(client.currentStatus()).toBe("disabled"));
+  });
+
+  it("sends an orphaned window's closure to the previous service before switching", async () => {
+    // #given
+    const closure = {
+      sessionId: "session-orphaned",
+      leaseId: "lease-orphaned",
+      leaseEpoch: 1,
+      browserEpoch: EPOCH,
+    };
+    const fixture = installBrowser({
+      local: persistedConfig({
+        ...CONFIG,
+        serviceOrigin: UNDERSTUDY_ORIGIN,
+        unattendedEnabled: false,
+      }),
+      session: {
+        "understudy:browserEpoch": EPOCH,
+        "understudy:assignments": {
+          version: 4,
+          assignments: [],
+          ownedWindows: [{ ...closure, tabId: 7, windowId: 3 }],
+          closedOutbox: [],
+          vacatedLeases: [],
+        },
+      },
+    });
+    fixture.removeWindow.mockRejectedValue(new Error("window still exists"));
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
+    await client.start();
+    expect(client.sessions.assignments()).toEqual([]);
+    expect(client.sessions.closureOutbox()).toEqual([]);
+    expect(client.sessions.ownedWindows()).toHaveLength(1);
+
+    // #when
+    const replacement = {
+      ...CONFIG,
+      serviceOrigin: SCP_ORIGIN,
+      deviceCredential: "new-credential",
+    };
+    await expect(client.configurePaired(replacement, undefined)).rejects.toThrow(
+      "paired profile configuration was superseded",
+    );
+
+    // #then
+    await expect(client.persistedPairingTransition(replacement)).resolves.toBe("staged");
+    await expect(client.persistedPairingTransition({
+      ...replacement,
+      deviceCredential: "unrelated-credential",
+    })).resolves.toBeNull();
+    expect(fixture.local.serviceOrigin).toBe(UNDERSTUDY_ORIGIN);
+    const cleanup = FakeWebSocket.instances.at(-1);
+    expect(cleanup?.url).toMatch(/^wss:\/\/understudy\.proofof\.tech\//);
+    fixture.removeWindow.mockResolvedValue(undefined);
+    cleanup?.open();
+    await vi.waitFor(() =>
+      expect(cleanup?.sent).toContainEqual({ type: "closed", ...closure }),
+    );
+    cleanup?.message({ type: "closed_ack", ...closure });
+    await vi.waitFor(() =>
+      expect(FakeWebSocket.instances.at(-1)?.url).toMatch(/^wss:\/\/browser\.nomixhq\.com\//),
+    );
+    expect(fixture.local.serviceOrigin).toBe(SCP_ORIGIN);
+  });
+
+  it("settles old-epoch closures before registering a new Chrome epoch", async () => {
+    const oldAssignment = {
+      sessionId: "session-old-epoch",
+      leaseId: "lease-old-epoch",
+      leaseEpoch: 3,
+      browserEpoch: EPOCH,
+      allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
+      tabId: 7,
+      windowId: 3,
+    };
+    const fixture = installBrowser({
+      local: {
+        ...persistedConfig(CONFIG),
+        "understudy:durableManagerRecovery": {
+          version: 4,
+          assignments: [oldAssignment],
+          ownedWindows: [oldAssignment],
+          closedOutbox: [],
+          vacatedLeases: [],
+        },
+      },
+    });
+    fixture.removeWindow.mockRejectedValueOnce(new Error("window still exists"));
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
+    const client = new ProfileClient();
+
+    await client.start();
+    expect(fixture.removeWindow).toHaveBeenCalledWith(oldAssignment.windowId);
+    const cleanup = FakeWebSocket.instances[0];
+    cleanup?.open();
+
+    await vi.waitFor(() =>
+      expect(cleanup?.sent).toContainEqual({
+        type: "closed",
+        sessionId: oldAssignment.sessionId,
+        leaseId: oldAssignment.leaseId,
+        leaseEpoch: oldAssignment.leaseEpoch,
+        browserEpoch: EPOCH,
+      }),
+    );
+    expect(fixture.removeWindow).toHaveBeenCalledTimes(2);
+    expect(cleanup?.sent).not.toContainEqual(
+      expect.objectContaining({ type: "device_hello" }),
+    );
+
+    cleanup?.message({
+      type: "closed_ack",
+      sessionId: oldAssignment.sessionId,
+      leaseId: oldAssignment.leaseId,
+      leaseEpoch: oldAssignment.leaseEpoch,
+      browserEpoch: EPOCH,
+    });
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const hosting = FakeWebSocket.instances[1];
+    hosting?.open();
+    expect(hosting?.sent).toContainEqual(
+      expect.objectContaining({
+        type: "device_hello",
+        browserEpoch: expect.not.stringMatching(new RegExp(`^${EPOCH}$`)),
+      }),
+    );
+  });
+
+  it("flushes a durable closure instead of sending an empty heartbeat", async () => {
+    installBrowser({ session: { "understudy:browserEpoch": EPOCH } });
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
+    const client = new ProfileClient();
+    await client.configure(CONFIG);
+    const hosting = FakeWebSocket.instances[0];
+    hosting?.open();
+    const closure = {
+      sessionId: "session-closed",
+      leaseId: "lease-closed",
+      leaseEpoch: 1,
+      browserEpoch: EPOCH,
+    };
+    vi.spyOn(client.sessions, "closureOutbox").mockReturnValue([closure]);
+    const before = hosting?.sent.length ?? 0;
+
+    await vi.advanceTimersByTimeAsync(22_000);
+
+    expect(hosting?.sent.slice(before)).toEqual([{ type: "closed", ...closure }]);
+  });
+
+  it("settles a pending closure before a hosting reconnect sends inventory", async () => {
+    const fixture = installBrowser({ session: { "understudy:browserEpoch": EPOCH } });
+    fixture.createWindow.mockResolvedValue({ id: 3, tabs: [{ id: 7 }] });
+    vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
+    const client = new ProfileClient();
+    await client.configure(CONFIG);
+    const first = FakeWebSocket.instances[0];
+    first?.open();
+    const assignment = {
+      sessionId: "session-hosting-reconnect",
+      leaseId: "lease-hosting-reconnect",
+      leaseEpoch: 1,
+      browserEpoch: EPOCH,
+    };
+    first?.message({
+      type: "provision",
+      ...assignment,
+      allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
+      sessionTicket: "session-ticket",
+    });
+    await vi.waitFor(() =>
+      expect(first?.sent).toContainEqual(
+        expect.objectContaining({ type: "provisioned", leaseId: assignment.leaseId }),
+      ),
+    );
+    first?.message({ type: "close_lease", ...assignment });
+    await vi.waitFor(() =>
+      expect(first?.sent).toContainEqual({ type: "closed", ...assignment }),
+    );
+
+    first?.emit("close", { code: 1006 });
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.waitFor(() =>
+      expect(
+        FakeWebSocket.instances.filter((socket) =>
+          socket.url.includes("/agents/device/"),
+        ),
+      ).toHaveLength(2),
+    );
+    const reconnect = FakeWebSocket.instances
+      .filter((socket) => socket.url.includes("/agents/device/"))
+      .at(-1);
+    reconnect?.open();
+
+    await vi.waitFor(() =>
+      expect(reconnect?.sent).toContainEqual({ type: "closed", ...assignment }),
+    );
+    expect(reconnect?.sent).not.toContainEqual(
+      expect.objectContaining({ type: "device_hello" }),
+    );
   });
 
   it("consumes a vacated lease only after its replacement runtime is installed", async () => {
@@ -770,6 +1487,7 @@ describe("ProfileClient startup cleanup", () => {
       type: "provision",
       ...vacated,
       allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
       sessionTicket: "session-ticket",
     });
 
@@ -880,11 +1598,73 @@ describe("ProfileClient startup cleanup", () => {
 
     await client.start();
 
-    expect(fixture.removeTab).toHaveBeenCalledWith(assignment.tabId);
+    expect(fixture.removeWindow).toHaveBeenCalledWith(assignment.windowId);
     expect(client.sessions.assignments()).toEqual([]);
     expect(client.sessions.closureOutbox()).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(client.currentStatus()).toBe("error");
+    await expect(client.pairingCredential(CONFIG.serviceOrigin)).resolves.toBeUndefined();
+  });
+
+  it("resumes a crash-fenced identity replacement only after local ownership closes", async () => {
+    const assignment = {
+      sessionId: "session-transition",
+      leaseId: "lease-transition",
+      leaseEpoch: 1,
+      browserEpoch: EPOCH,
+      allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
+      tabId: 7,
+      windowId: 3,
+    };
+    const replacement: ProfileConfig = {
+      ...CONFIG,
+      serviceOrigin: SCP_ORIGIN,
+      deviceId: "00000000-0000-4000-8000-000000000002",
+      deviceCredential: "fresh-credential",
+    };
+    const fixture = installBrowser({
+      local: {
+        ...persistedConfig({ ...replacement, unattendedEnabled: false }),
+        "understudy:stagedProfile": replacement,
+        "understudy:credentialRevoked": true,
+      },
+      session: {
+        "understudy:browserEpoch": EPOCH,
+        "understudy:assignments": {
+          version: 4,
+          assignments: [assignment],
+          ownedWindows: [assignment],
+          closedOutbox: [],
+          vacatedLeases: [],
+        },
+      },
+    });
+    fixture.removeWindow.mockRejectedValueOnce(new Error("window still exists"));
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => ticketResponse(),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
+
+    await client.start();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fixture.local["understudy:credentialRevoked"]).toBe(true);
+    expect(fixture.local["understudy:stagedProfile"]).toEqual(replacement);
+
+    await client.ensureConnection();
+
+    expect(client.sessions.assignments()).toEqual([]);
+    expect(client.sessions.ownedWindows()).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://browser.nomixhq.com/v1/device/connect-ticket");
+    expect(fetchMock.mock.calls[0]?.[1]?.headers).toEqual({
+      authorization: "Bearer fresh-credential",
+      "content-type": "application/json",
+    });
+    expect(fixture.local.unattendedEnabled).toBe(true);
+    expect(fixture.local["understudy:credentialRevoked"]).toBe(false);
+    expect(fixture.local["understudy:stagedProfile"]).toBeNull();
   });
 
   it("releases same-epoch assignments while the persisted profile is disabled", async () => {
@@ -908,7 +1688,7 @@ describe("ProfileClient startup cleanup", () => {
     const client = new ProfileClient();
 
     await client.start();
-    expect(fixture.removeTab).toHaveBeenCalledWith(7);
+    expect(fixture.removeWindow).toHaveBeenCalledWith(assignment.windowId);
     expect(FakeWebSocket.instances).toHaveLength(1);
     FakeWebSocket.instances[0]?.open();
     await vi.waitFor(() =>
@@ -950,7 +1730,7 @@ describe("ProfileClient startup cleanup", () => {
         "understudy:assignments": [assignment],
       },
     });
-    fixture.removeTab.mockRejectedValue(new Error("tab still exists"));
+    fixture.removeWindow.mockRejectedValue(new Error("window still exists"));
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(ticketResponse())
@@ -960,7 +1740,7 @@ describe("ProfileClient startup cleanup", () => {
     await client.start();
     expect(FakeWebSocket.instances).toHaveLength(1);
 
-    fixture.removeTab.mockResolvedValue(undefined);
+    fixture.removeWindow.mockResolvedValue(undefined);
     const replacement: ProfileConfig = {
       ...CONFIG,
       serviceOrigin: "https://new.example",
@@ -994,29 +1774,29 @@ describe("ProfileClient startup cleanup", () => {
       windowId: 3,
     };
     const fixture = installBrowser({
-      local: persistedConfig(CONFIG),
+      local: persistedConfig({ ...CONFIG, serviceOrigin: UNDERSTUDY_ORIGIN }),
       session: {
         "understudy:browserEpoch": EPOCH,
         "understudy:assignments": [assignment],
       },
     });
-    fixture.removeTab.mockRejectedValueOnce(new Error("tab still exists"));
+    fixture.removeWindow.mockRejectedValueOnce(new Error("window still exists"));
     const fetchMock = vi.fn(async (_input: RequestInfo | URL) =>
       ticketResponse(),
     );
     vi.stubGlobal("fetch", fetchMock);
-    const client = new ProfileClient();
+    const client = new ProfileClient(undefined, STORE_SERVICE_ORIGINS);
     await client.start();
 
-    fixture.removeTab.mockResolvedValue(undefined);
+    fixture.removeWindow.mockResolvedValue(undefined);
     const replacement: ProfileConfig = {
       ...CONFIG,
-      serviceOrigin: "https://new.example",
+      serviceOrigin: SCP_ORIGIN,
       deviceCredential: "new-credential",
     };
     await client.configure(replacement);
 
-    expect(fixture.local.serviceOrigin).toBe(CONFIG.serviceOrigin);
+    expect(fixture.local.serviceOrigin).toBe(UNDERSTUDY_ORIGIN);
     expect(fixture.local.unattendedEnabled).toBe(false);
     expect(fixture.local["understudy:stagedProfile"]).toEqual(replacement);
     expect(FakeWebSocket.instances).toHaveLength(2);
@@ -1062,9 +1842,9 @@ describe("ProfileClient startup cleanup", () => {
     ).toEqual([]);
 
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "https://old.example/v1/device/connect-ticket",
-      "https://old.example/v1/device/connect-ticket",
-      "https://new.example/v1/device/connect-ticket",
+      "https://understudy.proofof.tech/v1/device/connect-ticket",
+      "https://understudy.proofof.tech/v1/device/connect-ticket",
+      "https://browser.nomixhq.com/v1/device/connect-ticket",
     ]);
     expect(fixture.local.serviceOrigin).toBe(replacement.serviceOrigin);
     expect(fixture.local.unattendedEnabled).toBe(true);
@@ -1093,7 +1873,7 @@ describe("ProfileClient startup cleanup", () => {
         },
       },
     });
-    fixture.removeTab.mockRejectedValue(new Error("tab still exists"));
+    fixture.removeWindow.mockRejectedValue(new Error("window still exists"));
     vi.stubGlobal("fetch", vi.fn(async () => ticketResponse()));
     const client = new ProfileClient();
 
@@ -1107,6 +1887,7 @@ describe("ProfileClient startup cleanup", () => {
       leaseEpoch: 1,
       browserEpoch: EPOCH,
       allowedOrigins: ["https://app.example"],
+      policyVersion: 1,
       sessionTicket: "session-ticket-2",
     });
     cleanup?.message({
@@ -1117,9 +1898,15 @@ describe("ProfileClient startup cleanup", () => {
       browserEpoch: EPOCH,
       sessionTicket: "replacement-ticket",
     });
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(22_000);
 
     expect(fixture.createWindow).not.toHaveBeenCalled();
+    expect(cleanup?.sent).not.toContainEqual(
+      expect.objectContaining({ type: "device_hello" }),
+    );
+    expect(cleanup?.sent).not.toContainEqual(
+      expect.objectContaining({ type: "heartbeat" }),
+    );
     expect(
       FakeWebSocket.instances.filter((socket) =>
         socket.url.includes("/agents/session/"),

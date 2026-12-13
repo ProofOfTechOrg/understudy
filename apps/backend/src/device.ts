@@ -4,11 +4,14 @@ import {
   DEVICE_CONTROL_FRAME_MAX_BYTES,
   PROTOCOL_VERSION,
   safeParseDeviceControlClientFrame,
+  type AssignmentInventory,
   type DeviceControlServerFrame,
+  type OwnedWindow,
   type ProtocolCapability,
 } from "@understudy/protocol";
 import {
-  deviceCredentialExists,
+  currentDeviceAuthority,
+  deviceCredentialStatus,
   mintWsTicket,
   verifyWsTicket,
   type DeviceIdentity,
@@ -26,6 +29,9 @@ interface DeviceState {
   browser: string | null;
   extVersion: string | null;
   capabilities: ProtocolCapability[];
+  // Absent on states persisted before the dashboard kill switch shipped, so
+  // every read must treat `undefined` as "not revoked" (compare with === true).
+  credentialRevoked?: boolean;
 }
 
 interface AuthorizedConnectionState {
@@ -40,12 +46,21 @@ interface DeviceAuthRow {
   credential_version: number;
 }
 
+/**
+ * "closed" reports that connections were torn down, not that every close()
+ * succeeded — closeRevoked swallows a refusing socket, and the marker is what
+ * makes the revocation stick regardless.
+ */
+export type RevokeCredentialOutcome = "closed" | "no_socket" | "wrong_tenant";
+
 interface DeviceAuthorityFence {
   connectionId: string;
   tenantId: string;
   browserEpoch: string;
   credentialDigest: string;
   credentialVersion: number;
+  allowedOrigins: string[];
+  policyVersion: number;
 }
 
 export class DeviceAgent extends Agent<Env, DeviceState> {
@@ -56,6 +71,7 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
     browser: null,
     extVersion: null,
     capabilities: [],
+    credentialRevoked: false,
   };
 
   constructor(ctx: AgentContext, env: Env) {
@@ -89,6 +105,7 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
 
   async authorizeCredential(identity: DeviceIdentity): Promise<boolean> {
     if (identity.deviceId !== this.name) return false;
+    if (this.isCredentialRevoked()) return false;
     const existing = this.authority();
     if (
       existing !== undefined &&
@@ -149,6 +166,10 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
   }
 
   async onConnect(connection: Connection, ctx: ConnectionContext): Promise<void> {
+    if (this.isCredentialRevoked()) {
+      this.closeRevoked(connection);
+      return;
+    }
     const ticket = new URL(ctx.request.url).searchParams.get("ticket") ?? "";
     const claims = await verifyWsTicket(
       ticket,
@@ -156,12 +177,32 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
       this.env,
     );
     let authority = this.authority();
+    const currentAuthority =
+      claims === null || authority === undefined
+        ? null
+        : await currentDeviceAuthority(
+            authority.credential_digest,
+            {
+              tenantId: claims.tenantId,
+              deviceId: claims.deviceId,
+              credentialVersion: claims.credentialVersion ?? 0,
+            },
+            this.env,
+          );
     if (
       claims === null ||
       authority === undefined ||
+      currentAuthority === null ||
+      currentAuthority.kind === "invalid" ||
       claims.deviceId !== this.name ||
       claims.tenantId !== authority.tenant_id ||
       claims.credentialVersion !== authority.credential_version ||
+      (currentAuthority.kind === "live" &&
+        (claims.policyVersion !== currentAuthority.identity.policyVersion ||
+          !sameOrigins(
+            claims.allowedOrigins ?? [],
+            currentAuthority.identity.allowedOrigins,
+          ))) ||
       !(await this.consumeTicket(claims))
     ) {
       connection.close(1008, "invalid or replayed device ticket");
@@ -175,6 +216,17 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
       claims.credentialVersion !== authority.credential_version
     ) {
       connection.close(1008, "stale device ticket");
+      return;
+    }
+    // Re-read after the ticket-verify awaits. The socket is already accepted
+    // (partyserver accepts before invoking onConnect), so a revoke landing
+    // mid-verify DID close it via revokeCredential's close-all — but this
+    // continuation would then re-point activeConnectionId at that dead socket,
+    // undoing the clear the kill switch just made. Refusing here is what keeps
+    // "marker set ⇒ activeConnectionId null" true, which is in turn why
+    // onMessage's guard needs no reset of its own.
+    if (this.isCredentialRevoked()) {
+      this.closeRevoked(connection);
       return;
     }
 
@@ -203,6 +255,16 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
   }
 
   async onMessage(connection: Connection, message: WSMessage): Promise<void> {
+    // Ahead of the isAuthoritative early-return: sockets outlive the DO
+    // instance, so a hibernation-woken connection (or one the close-all loop
+    // missed) dies on its next frame — a heartbeat within 22 s. No
+    // activeConnectionId reset needed: revokeCredential clears it in the same
+    // atomic setState as the marker, and onConnect — the only writer that sets
+    // it non-null — refuses to run while the marker is up.
+    if (this.isCredentialRevoked()) {
+      this.closeRevoked(connection);
+      return;
+    }
     if (!this.isAuthoritative(connection)) return;
     if (typeof message !== "string") {
       connection.close(1009, "binary device frames are not supported");
@@ -241,6 +303,24 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
           connection.close(1008, "device hello fence mismatch");
           return;
         }
+        const currentAuthority = await currentDeviceAuthority(
+          fence.credentialDigest,
+          {
+            tenantId: fence.tenantId,
+            deviceId: this.name,
+            credentialVersion: fence.credentialVersion,
+          },
+          this.env,
+        );
+        if (
+          currentAuthority.kind === "invalid" ||
+          (currentAuthority.kind === "live" &&
+            (currentAuthority.identity.policyVersion !== fence.policyVersion ||
+              !sameOrigins(currentAuthority.identity.allowedOrigins, fence.allowedOrigins)))
+        ) {
+          connection.close(1008, "stale device policy ticket");
+          return;
+        }
         let allowedOrigins: string[];
         try {
           allowedOrigins = canonicalizeOrigins(frame.allowedOrigins);
@@ -263,14 +343,26 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
           browserEpoch: frame.browserEpoch,
           credentialDigest: fence.credentialDigest,
           credentialVersion: fence.credentialVersion,
-          allowedOrigins,
+          allowedOrigins: fence.allowedOrigins,
+          policyVersion: fence.policyVersion,
+          authoritySource:
+            currentAuthority.kind === "live"
+              ? currentAuthority.source
+              : "directory",
+          acknowledgedPolicyVersion:
+            frame.policyVersion === fence.policyVersion &&
+            sameOrigins(allowedOrigins, fence.allowedOrigins)
+              ? fence.policyVersion
+              : null,
+          assignments: frame.assignments,
+          ownedWindows: frame.ownedWindows,
           capabilities: frame.capabilities,
         });
         if (!this.matchesAuthority(connection, fence)) return;
         if (!registration.accepted) {
-          if (this.state.activeConnectionId === connection.id) {
-            this.setState({ ...this.state, activeConnectionId: null });
-          }
+          // Unconditional: matchesAuthority above already proved this is the
+          // active connection (captureAuthority requires the id to match).
+          this.setState({ ...this.state, activeConnectionId: null });
           connection.setState(null);
           connection.close(1008, "stale device registration");
           return;
@@ -283,22 +375,46 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
             deviceId: this.name,
           });
         }
+        await this.reconcileInventory(
+          connection,
+          fence,
+          frame.assignments,
+          frame.ownedWindows,
+        );
         return;
       }
       case "heartbeat": {
-        if (
-          frame.deviceId !== this.name ||
-          frame.browserEpoch !== fence.browserEpoch ||
-          !(await deviceCredentialExists(
-            fence.credentialDigest,
+        const credentialStatus =
+          frame.deviceId === this.name && frame.browserEpoch === fence.browserEpoch
+            ? await deviceCredentialStatus(
+                fence.credentialDigest,
+                {
+                  tenantId: fence.tenantId,
+                  deviceId: this.name,
+                  credentialVersion: fence.credentialVersion,
+                },
+                this.env,
+              )
+            : "revoked";
+        if (credentialStatus === "superseded") {
+          if (!this.matchesAuthority(connection, fence)) return;
+          await this.coordinator(fence.tenantId).suspendForCredentialRotation(
+            this.name,
             {
-              tenantId: fence.tenantId,
-              deviceId: this.name,
+              credentialDigest: fence.credentialDigest,
               credentialVersion: fence.credentialVersion,
             },
-            this.env,
-          ))
-        ) {
+          );
+          if (!this.matchesAuthority(connection, fence)) return;
+          await emitTelemetry(this.env, {
+            event: "device_offline",
+            outcome: "credential_rotation_pending",
+            tenantId: fence.tenantId,
+            deviceId: this.name,
+          });
+          return;
+        }
+        if (credentialStatus === "revoked") {
           if (!this.matchesAuthority(connection, fence)) return;
           const revoked = await this.coordinator(fence.tenantId).revokeDevice(
             this.name,
@@ -315,53 +431,87 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
             deviceId: this.name,
           });
           if (!this.matchesAuthority(connection, fence)) return;
-          this.send(connection, { type: "credential_revoked" });
-          if (this.state.activeConnectionId === connection.id) {
-            this.setState({ ...this.state, activeConnectionId: null });
-          }
-          connection.setState(null);
-          connection.close(1008, "device credential revoked");
+          // Unconditional for the same reason as the registration branch above:
+          // matchesAuthority already established this is the active connection.
+          this.setState({ ...this.state, activeConnectionId: null });
+          this.closeRevoked(connection);
           return;
         }
-        if (!this.matchesAuthority(connection, fence)) return;
-        const heartbeat = await this.coordinator(fence.tenantId).heartbeat(
-          this.name,
-          frame.browserEpoch,
-          frame.leaseIds,
-        );
-        if (!this.matchesAuthority(connection, fence)) return;
-        if (!heartbeat.ok) {
-          connection.close(1008, "device heartbeat rejected");
-          return;
-        }
-        for (const lease of heartbeat.recoveries) {
-          const session = await getAgentByName(this.env.SESSION, lease.sessionId);
-          if (!this.matchesAuthority(connection, fence)) return;
-          await session.beginRecovery(lease);
-          if (!this.matchesAuthority(connection, fence)) return;
-          await this.sendProvision(lease, fence);
-          if (!this.matchesAuthority(connection, fence)) return;
-          await emitTelemetry(this.env, {
-            event: "recovery",
-            outcome: "provision_sent",
+        const currentAuthority = await currentDeviceAuthority(
+          fence.credentialDigest,
+          {
             tenantId: fence.tenantId,
             deviceId: this.name,
-            sessionId: lease.sessionId,
-          });
-        }
-        for (const lease of heartbeat.assignments) {
-          const session = await getAgentByName(this.env.SESSION, lease.sessionId);
+            credentialVersion: fence.credentialVersion,
+          },
+          this.env,
+        );
+        if (currentAuthority.kind === "invalid") {
           if (!this.matchesAuthority(connection, fence)) return;
-          if (await session.needsSessionTicket()) {
-            if (!this.matchesAuthority(connection, fence)) return;
-            await this.sendSessionTicket(lease, fence);
+          connection.close(1008, "device authority unavailable");
+          return;
+        }
+        let currentFence = fence;
+        if (
+          currentAuthority.kind === "live" &&
+          (currentAuthority.identity.policyVersion !== fence.policyVersion ||
+            !sameOrigins(currentAuthority.identity.allowedOrigins, fence.allowedOrigins))
+        ) {
+          if (!this.matchesAuthority(connection, fence)) return;
+          if (currentAuthority.source === "static") {
+            const policyUpdated = await this.coordinator(
+              fence.tenantId,
+            ).advanceStaticDevicePolicy({
+              deviceId: this.name,
+              policyVersion: currentAuthority.identity.policyVersion,
+              allowedOrigins: currentAuthority.identity.allowedOrigins,
+              narrowing: fence.allowedOrigins.some(
+                (origin) => !currentAuthority.identity.allowedOrigins.includes(origin),
+              ),
+            });
+            if (!policyUpdated || !this.matchesAuthority(connection, fence)) {
+              connection.close(1008, "stale device policy");
+              return;
+            }
           }
-          if (!this.matchesAuthority(connection, fence)) return;
+          const state = connection.state as AuthorizedConnectionState;
+          connection.setState({
+            authorized: true,
+            claims: {
+              ...state.claims,
+              policyVersion: currentAuthority.identity.policyVersion,
+              allowedOrigins: [...currentAuthority.identity.allowedOrigins],
+            },
+          } satisfies AuthorizedConnectionState);
+          this.send(connection, {
+            type: "policy_update",
+            policyVersion: currentAuthority.identity.policyVersion,
+            allowedOrigins: currentAuthority.identity.allowedOrigins,
+          });
+          currentFence = this.captureAuthority(connection) ?? fence;
         }
-        for (const lease of heartbeat.closures) {
-          if (!this.matchesAuthority(connection, fence)) return;
-          await this.requestClose(lease);
+        await this.reconcileInventory(
+          connection,
+          currentFence,
+          frame.assignments,
+          frame.ownedWindows,
+        );
+        return;
+      }
+      case "policy_ack": {
+        if (
+          frame.deviceId !== this.name ||
+          frame.browserEpoch !== fence.browserEpoch ||
+          frame.policyVersion !== fence.policyVersion
+        ) {
+          connection.close(1008, "device policy acknowledgement mismatch");
+          return;
         }
+        await this.coordinator(fence.tenantId).acknowledgePolicy(
+          this.name,
+          fence.browserEpoch,
+          frame.policyVersion,
+        );
         return;
       }
       case "provisioned": {
@@ -399,12 +549,18 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
         });
         return;
       }
-      case "provision_failed":
-        await this.coordinator(fence.tenantId).markProvisionFailed({
+      case "provision_failed": {
+        const lease = await this.coordinator(fence.tenantId).markProvisionFailed({
           ...frame,
           deviceId: this.name,
         });
         if (!this.matchesAuthority(connection, fence)) return;
+        if (lease !== null) {
+          const session = await getAgentByName(this.env.SESSION, frame.sessionId);
+          await session.markLifecycle("closing", true);
+          if (!this.matchesAuthority(connection, fence)) return;
+          await this.requestClose(lease);
+        }
         await emitTelemetry(this.env, {
           event: "provisioning",
           outcome: "failed",
@@ -413,6 +569,7 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
           sessionId: frame.sessionId,
         });
         return;
+      }
       case "closed": {
         const confirmation = await this.coordinator(fence.tenantId).confirmClosed({
           ...frame,
@@ -449,6 +606,58 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
     this.setState({ ...this.state, activeConnectionId: null });
   }
 
+  private async reconcileInventory(
+    connection: Connection,
+    fence: DeviceAuthorityFence,
+    assignments: AssignmentInventory[],
+    ownedWindows: OwnedWindow[],
+  ): Promise<void> {
+    if (!this.matchesAuthority(connection, fence)) return;
+    const heartbeat = await this.coordinator(fence.tenantId).heartbeat(
+      this.name,
+      fence.browserEpoch,
+      assignments,
+      ownedWindows,
+    );
+    if (!this.matchesAuthority(connection, fence)) return;
+    if (!heartbeat.ok) {
+      connection.close(1008, "device inventory rejected");
+      return;
+    }
+    for (const lease of heartbeat.recoveries) {
+      const session = await getAgentByName(this.env.SESSION, lease.sessionId);
+      if (!this.matchesAuthority(connection, fence)) return;
+      await session.beginRecovery(lease);
+      if (!this.matchesAuthority(connection, fence)) return;
+      await this.sendProvision(lease, fence);
+      if (!this.matchesAuthority(connection, fence)) return;
+      await emitTelemetry(this.env, {
+        event: "recovery",
+        outcome: "provision_sent",
+        tenantId: fence.tenantId,
+        deviceId: this.name,
+        sessionId: lease.sessionId,
+      });
+    }
+    for (const lease of heartbeat.assignments) {
+      const session = await getAgentByName(this.env.SESSION, lease.sessionId);
+      if (!this.matchesAuthority(connection, fence)) return;
+      if (await session.needsSessionTicket()) {
+        if (!this.matchesAuthority(connection, fence)) return;
+        await this.sendSessionTicket(lease, fence);
+      }
+      if (!this.matchesAuthority(connection, fence)) return;
+    }
+    for (const lease of heartbeat.closures) {
+      if (!this.matchesAuthority(connection, fence)) return;
+      await this.requestClose(lease);
+    }
+    for (const orphan of heartbeat.orphans) {
+      if (!this.matchesAuthority(connection, fence)) return;
+      this.send(connection, { type: "close_orphan", ...orphan });
+    }
+  }
+
   async requestProvision(lease: LeaseResource): Promise<boolean> {
     if (
       this.state.tenantId === null ||
@@ -458,6 +667,30 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
       return false;
     }
     return this.sendProvision(lease);
+  }
+
+  async pushPolicy(
+    tenantId: string,
+    policyVersion: number,
+    allowedOrigins: string[],
+  ): Promise<boolean> {
+    const connection = this.authoritativeConnection();
+    if (connection === undefined) return false;
+    const fence = this.captureAuthority(connection);
+    if (fence === null || fence.tenantId !== tenantId || policyVersion <= fence.policyVersion) {
+      return false;
+    }
+    const state = connection.state as AuthorizedConnectionState;
+    connection.setState({
+      authorized: true,
+      claims: {
+        ...state.claims,
+        policyVersion,
+        allowedOrigins: [...allowedOrigins],
+      },
+    } satisfies AuthorizedConnectionState);
+    this.send(connection, { type: "policy_update", policyVersion, allowedOrigins });
+    return true;
   }
 
   async requestClose(lease: LeaseResource): Promise<boolean> {
@@ -477,6 +710,49 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
       browserEpoch: lease.browserEpoch,
     });
     return true;
+  }
+
+  /**
+   * Dashboard kill switch. The persisted marker — not the close — makes an
+   * already-minted ticket fail in authorizeCredential/onConnect while the
+   * directory revocation independently blocks fresh tickets.
+   *
+   * Fenced on tenant because the DEVICE namespace is global —
+   * `getByName(deviceId)` reaches any tenant's agent, so a foreign deviceId
+   * must not brick a device. The fence is only total once an authority row
+   * exists: a device paired but never connected has no row yet, and the
+   * allowance is what lets the owner pre-arm it. In that window the caller's
+   * ownership check is the sole gate, which is why revokeDeviceForOwner —
+   * not a route handler — is the only path here.
+   *
+   * The marker is irreversible: nothing clears it, and there is no un-revoke.
+   * Recovery rotates the installation's directory credential. The extension
+   * must reconnect with the new credential before this agent accepts it.
+   *
+   * Closes every connection, authorized or not — a superseded socket can idle
+   * open, and one that never finished authorizing is no safer to leave up.
+   * No awaits: atomic with respect to every other DO event.
+   *
+   * "wrong_tenant" is distinct from "no_socket" because it is unreachable via
+   * the supported path: if it ever fires, either the ownership check regressed
+   * or someone is probing foreign ids, and that must not look like a no-op.
+   */
+  async revokeCredential(tenantId: string): Promise<RevokeCredentialOutcome> {
+    const authority = this.authority();
+    if (authority !== undefined && authority.tenant_id !== tenantId) {
+      return "wrong_tenant";
+    }
+    this.setState({
+      ...this.state,
+      credentialRevoked: true,
+      activeConnectionId: null,
+    });
+    let hadConnections = false;
+    for (const connection of this.getConnections()) {
+      this.closeRevoked(connection);
+      hadConnections = true;
+    }
+    return hadConnections ? "closed" : "no_socket";
   }
 
   private async sendProvision(
@@ -522,6 +798,7 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
       leaseEpoch: lease.leaseEpoch,
       browserEpoch: lease.browserEpoch,
       allowedOrigins: lease.allowedOrigins,
+      policyVersion: lease.policyVersion,
       sessionTicket,
     });
     return true;
@@ -630,6 +907,8 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
       claims.tenantId !== authority.tenant_id ||
       claims.deviceId !== authority.device_id ||
       claims.credentialVersion !== authority.credential_version ||
+      claims.allowedOrigins === undefined ||
+      claims.policyVersion === undefined ||
       this.state.tenantId !== claims.tenantId ||
       this.state.browserEpoch !== claims.browserEpoch
     ) {
@@ -641,6 +920,8 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
       browserEpoch: claims.browserEpoch,
       credentialDigest: authority.credential_digest,
       credentialVersion: authority.credential_version,
+      allowedOrigins: [...claims.allowedOrigins],
+      policyVersion: claims.policyVersion,
     };
   }
 
@@ -655,6 +936,40 @@ export class DeviceAgent extends Agent<Env, DeviceState> {
   private send(connection: Connection, frame: DeviceControlServerFrame): void {
     connection.send(JSON.stringify(frame));
   }
+
+  /**
+   * A method, not an inline `this.state.credentialRevoked === true`: the field
+   * is set by a concurrent RPC, so every guard must re-read it. Inline reads let
+   * TypeScript narrow the first check across subsequent awaits and declare the
+   * later guards dead — exactly the mid-verify race they exist to close.
+   */
+  private isCredentialRevoked(): boolean {
+    return this.state.credentialRevoked === true;
+  }
+
+  /**
+   * Frame-before-close is load-bearing: the extension treats 1008 as retryable
+   * and stops reconnecting only on the credential_revoked frame (ReconnectingWs
+   * terminal codes are 4001/4003).
+   *
+   * Teardown only — the caller owns the marker. The heartbeat backstop shares
+   * this helper and deliberately does NOT set it: that path also fires on
+   * credential supersession, where arming an irreversible marker would brick a
+   * device that merely rotated.
+   */
+  private closeRevoked(connection: Connection): void {
+    try {
+      this.send(connection, { type: "credential_revoked" });
+    } catch {
+      // A closing socket may refuse the frame; the marker guards still hold.
+    }
+    connection.setState(null);
+    try {
+      connection.close(1008, "device credential revoked");
+    } catch {
+      // Already closed; the persisted marker keeps the revocation durable.
+    }
+  }
 }
 
 function sameAuthorityFence(
@@ -666,8 +981,14 @@ function sameAuthorityFence(
     left.tenantId === right.tenantId &&
     left.browserEpoch === right.browserEpoch &&
     left.credentialDigest === right.credentialDigest &&
-    left.credentialVersion === right.credentialVersion
+    left.credentialVersion === right.credentialVersion &&
+    left.policyVersion === right.policyVersion &&
+    sameOrigins(left.allowedOrigins, right.allowedOrigins)
   );
+}
+
+function sameOrigins(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((origin, index) => origin === right[index]);
 }
 
 async function sha256Hex(value: string): Promise<string> {

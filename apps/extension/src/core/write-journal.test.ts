@@ -107,4 +107,45 @@ describe("WriteJournal", () => {
     expect(JSON.stringify(storage.values)).not.toContain("secret-ref");
     expect(JSON.stringify(storage.values)).not.toContain("prior-url.example");
   });
+
+  it("excludes obsolete completed results from recovery while retaining current records", async () => {
+    const storage = new MemoryStorage();
+    const prepared = { ...PREPARED, state: "prepared" };
+    const started = {
+      ...PREPARED,
+      attemptId: "attempt-2",
+      commandId: "command-2",
+      state: "started",
+    };
+    const unknown = {
+      ...PREPARED,
+      attemptId: "attempt-3",
+      commandId: "command-3",
+      state: "unknown",
+    };
+    const completed = {
+      ...PREPARED,
+      attemptId: "attempt-4",
+      commandId: "command-4",
+      state: "completed_unacked",
+      event: { type: "action_result", commandId: "command-4", ok: true },
+    };
+    const obsolete = {
+      ...PREPARED,
+      attemptId: "attempt-5",
+      commandId: "command-5",
+      attachmentId: "attachment-1",
+      state: "completed_unacked",
+      event: {
+        type: "card_submission_result",
+        commandId: "command-5",
+        status: "outcome_unknown",
+        reason: "submission_attempted",
+      },
+    };
+    storage.values.journal = [prepared, started, obsolete, unknown, completed];
+    const journal = new WriteJournal(storage, "journal");
+
+    expect(await journal.recover()).toEqual([prepared, started, unknown, completed]);
+  });
 });

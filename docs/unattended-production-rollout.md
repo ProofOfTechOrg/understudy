@@ -1,933 +1,345 @@
 <!-- Content type: How-to -->
 
-# Finish the unattended production rollout
-
-This runbook is the canonical operator record for Understudy’s unattended production rollout. Keep it current in every implementation, deployment, canary, and ramp pull request until the final 24-hour operational soak passes.
-
-## Define the finish line
-
-The rollout is complete only when every condition below holds:
-
-- Understudy’s additive Durable Object migration `v2` and dual-protocol backend are live
-- The production Chromium acceptance suite passes
-- The read-only 24-hour soak passes
-- Metamind proves an unattended workflow governed by FlowSafe approvals and Breakwater connectors
-- Correlated audit evidence proves durable session cleanup and no write before approval
-- Allowlisted production traffic completes the `1 → 5 → all` ramp
-- The final 24-hour operational soak passes
-- This runbook records full release SHAs, deployment and version IDs, proof artifacts, metrics evidence, and the rollback baseline
-
-Do not declare the project finished from a code merge, package release, Worker deployment, or single proof run.
-
-## Update the status ledger
-
-Update this table in the pull request that changes a gate. Use only `Not started`, `In progress`, `Blocked`, `Passed`, or `Rolled back` as the state.
-
-| Field | Required evidence |
-|---|---|
-| Gate | Named phase and acceptance gate |
-| State | `Not started`, `In progress`, `Blocked`, `Passed`, or `Rolled back` |
-| Approved SHA | Full Git commit, never a branch name |
-| Deployment | Cloudflare deployment and version IDs, or an explicit reason that no deployment applies |
-| Evidence | Continuous integration (CI) run, proof artifact, query result, or operator record |
-| Completed | Coordinated Universal Time (UTC) timestamp |
-| Owner | Engineering, release operator, or canary operator |
-
-Never mark a gate `Passed` without its approved SHA, deployment disposition, evidence, completion timestamp, and owner. Use `Pending` for evidence that does not exist yet. Do not use a branch name as temporary SHA evidence.
-
-| Gate | State | Approved SHA | Deployment | Evidence | Completed | Owner |
-|---|---|---|---|---|---|---|
-| Phase 0a: release-flow baseline | Passed | `4843b6bccd8e1028c8fb6dba7812d643a4106778` | Not applicable: package and branch-flow gate | [PR #20](https://github.com/ProofOfTechOrg/understudy/pull/20), [PR #21](https://github.com/ProofOfTechOrg/understudy/pull/21), [master CI](https://github.com/ProofOfTechOrg/understudy/actions/runs/30255565127), [Version](https://github.com/ProofOfTechOrg/understudy/actions/runs/30255262164), [Release](https://github.com/ProofOfTechOrg/understudy/actions/runs/30255565196) | `2026-07-27T09:51:30Z` | Release operator |
-| Phase 0b: rollout runbook merged | Passed | `464763bd6c39b86f6154fcb7c95ed3edfe75ef4e` | Not applicable: documentation gate | [PR #22](https://github.com/ProofOfTechOrg/understudy/pull/22) merged; [CI](https://github.com/ProofOfTechOrg/understudy/actions/runs/30323913062) and [Version](https://github.com/ProofOfTechOrg/understudy/actions/runs/30323913036) passing. Release workflow is a no-op: no pending changesets, no published-package code changed | `2026-07-28T02:51:30Z` | Engineering |
-| Phase 1a: Metamind implementation | Passed | Metamind `fb6a7b706106306d95861ebe4a7abf0f5c65c6b8` (merged to `dev`) | Not applicable: implementation gate; production still on the baseline | [PR #17](https://github.com/ProofOfTechOrg/metamind/pull/17) merged, [CI passing](https://github.com/ProofOfTechOrg/metamind/actions/runs/30325493776) (app, worker, preflight). Worker lane covers typecheck, 716 tests, Biome, proof-runner self-test in both modes, `pnpm build` + `validate-build.sh`. Both migration copies apply to SQLite with identical schemas; the additive file is idempotent | `2026-07-28T03:21:33Z` | Engineering |
-| Phase 1b: Metamind attended deployment and proof | In progress | Metamind `5fb1e118487377132e6d5b571607b13fcb669f4d` (merged to `master`) | Deployment `906afcb2-aca0-4f51-b985-2b1f9b411b00`, version `2143000b-0171-49c9-991d-dc05af8c894b` at `2026-07-28T03:47:58Z`. Deployment message `release 5fb1e118487377132e6d5b571607b13fcb669f4d` | D1 lease migration applied BEFORE the promotion: `changes: 1, changed_db: true, num_tables: 34`; verification returns `browser_session_leases` with both indexes and is queryable post-deploy (`COUNT(*) = 0`). `/health.commit` = `5fb1e118487377132e6d5b571607b13fcb669f4d`, confirmed by five consecutive matching reads. [PR #18](https://github.com/ProofOfTechOrg/metamind/pull/18), [CI](https://github.com/ProofOfTechOrg/metamind/actions/runs/30326639077). Smoke: `/` 302 to `/app/`, `/app/` 200, `/v1` 401 unauthenticated. Deployed with `UNDERSTUDY_SESSION_MODE=attended`. **Remaining: the attended production proof**, which needs an operator at a Chromium browser | Pending | Release operator |
-| Phase 2: Understudy `v2`, flags-off rollback baseline | Not started | Pending | Current baseline: deployment `b73220f0-8035-40d2-9987-243770d96306`, version `41434382-ecdd-4f95-a27c-811c4337b6bd` | Source preconditions verified on `dev@ee105ac7de0b0a8022e815f601fc991a0c8144d7` (no deployment): `pnpm install --frozen-lockfile`, `build`, `typecheck`, `test` (194 backend) all pass, and `wrangler deploy --dry-run` confirms migration `v2`, the `SESSION`/`DEVICE`/`TENANT_CONTROL` bindings, `ANALYTICS`, `RATE_LIMITER`, `VAULT`, quota policy, and both rollout variables at `"[]"`. Still pending: `wrangler secret list`, the deploy itself, and the active-version inspection | Pending | Release operator |
-| Phase 3a: canary device acceptance | Not started | Pending | Pending | Pending | Pending | Canary operator |
-| Phase 3b: 24-hour read-only soak | Not started | Pending | Pending | Pending | Pending | Canary operator |
-| Phase 4: governed Metamind unattended proof | Not started | Pending | Pending | Pending | Pending | Canary operator |
-| Phase 5a: one-record production gate | Not started | Pending | Pending | Pending | Pending | Canary operator |
-| Phase 5b: five-record production gate | Not started | Pending | Pending | Pending | Pending | Canary operator |
-| Phase 5c: all-allowlisted 24-hour gate | Not started | Pending | Pending | Pending | Pending | Canary operator |
-| Phase 6: rollout closeout | Not started | Pending | Pending | Pending | Pending | Release operator |
-
-## Unplanned Phase 1b deployment (2026-07-28)
-
-Pushing the Metamind Phase 1a branch `feat/unattended-phase-1` deployed it to **production**. Nothing was merged; the push alone was sufficient.
-
-A built branch does not preview here, it deploys. Non-production branch builds normally produce a preview version because Cloudflare runs `wrangler versions upload` for them — the preview behavior comes from the COMMAND, not the branch. Metamind's configured deploy command is `npx wrangler deploy`, which creates a deployment at 100% traffic on whatever branch it runs. Deployment `0b7c23c4-8c32-41ac-ac68-92cca84d255c` records exactly that: version `998ca9c2` at 100%, not a version upload.
-
-| Fact | Value |
-|---|---|
-| Deployed version | `998ca9c2-95cb-4731-a2a0-29bf94163acd` at `2026-07-28T02:46:04Z` |
-| Displaced baseline | version `b7890ecc-b4c4-489f-a67f-3cafbca67b6a` |
-| `/health.commit` | `e602b3b32426e35490d8f1df6bdc3f7ebebbd9de` — an unmerged pull-request branch |
-| D1 state | `browser_session_leases` absent; the deployed code queries it |
-
-Impact is confined to browser enrichment: `POST /v1/intake/records/:id/enrich-website` fails because the lease table is missing, and the 15-minute sweep logs `browser-lease-sweep-error` each tick. The primary lead-intake workflow, authentication, CRM commit, and Gmail draft paths are untouched, and the approval-resume lease release is internally contained, so approval decisions still land.
-
-This inverts the ordering Phase 1b requires — the additive D1 migration must be applied **before** deploying code that queries the table — and the deployment carries no `/health` verification and no attended proof, so it is not a passed gate.
-
-### Resolution
-
-Rolled back at `2026-07-28T02:54:56Z`. Deployment `09d99cf6-6ef7-404b-81dd-99d36319ac77` restored version `b7890ecc-b4c4-489f-a67f-3cafbca67b6a`, and `/health.commit` reads `local` again — the documented baseline. Production D1 was never modified, which is the correct state for the restored code. Rolling back rather than applying the migration was chosen because the displaced version had no `/health` verification and no attended proof behind it, so it was an unrecorded state rather than a passed gate; returning to a known baseline lets Phase 1b run in the order this runbook specifies.
-
-Metamind pull request #17 (Phase 1a) is held open and green, unmerged, because merging it would trigger another branch build and redeploy production.
-
-Before any further Metamind deployment:
-
-1. **Done `2026-07-28T03:1xZ`.** Non-production branch builds are Disabled in the Metamind Workers Builds configuration (production branch `master`). Verified by pushing to the branch afterwards: no new deployment record, `/health.commit` unchanged at `local`, and the `Workers Builds: metamind` check no longer appears on the pull request — it was present on the push that caused this incident. If branch builds are ever wanted back, their deploy command must be `wrangler versions upload`; and even a correct preview binds production D1, KV, and Durable Objects here, because there is one wrangler environment with top-level bindings.
-2. **Done.** Metamind's `docs/deploy.md` corrected in `8173ddd`, merged with [PR #17](https://github.com/ProofOfTechOrg/metamind/pull/17).
-
-Phase 1a is merged. Phase 1b remains, and its ordering is below.
-
-### Phase 1b ordering, with the auto-deploy in the picture
-
-The promotion to Metamind's default branch **is** the production deploy. `pnpm deploy:prod` is not what ships production in the normal flow — the merge is. That removes the window this runbook's Phase 1 sequence assumes between deploying code and applying its schema, so:
-
-Apply `packages/worker/sql/add-browser-session-leases.sql` to production D1 **before** promoting to `master`, not after. The deployed code queries that table on the enrichment path; promoting first repeats the failure this section records.
-
-**Chosen and in force:** the default-branch auto-deploy stays enabled, and its Workers Builds commands were changed so that it runs the source-controlled deploy script rather than a bare `wrangler deploy`:
-
-| Setting | Value |
-|---|---|
-| Production branch | `master` |
-| Build command | `pnpm build` |
-| Deploy command | `bash scripts/deploy.sh --skip-build` |
-| Non-production branch builds | Disabled |
-
-Every production deploy therefore carries a SHA-stamped `--var COMMIT` and deployment message plus a `/health.commit` verification, with the logic reviewable in the repository and only a one-line reference in the dashboard. Confirmed working on the Phase 1b deployment: deployment `906afcb2` records the message `release 5fb1e118…`, which only `scripts/deploy.sh` produces.
-
-State what this does and does not gate. The clean-tree checks are genuine pre-deploy gates but apply only to local `pnpm deploy:prod` runs, since a CI checkout is clean by construction. The `/health.commit` check runs AFTER `wrangler deploy` has landed, so it detects a mismatch and fails the run loudly — it cannot reject a deployment that already happened. Treat a red verification as "roll back", not "nothing shipped".
-
-### Verifying `/health.commit` after a deployment
-
-A deployment propagates across the edge over seconds to minutes, and during that window `/health` legitimately answers with EITHER version depending on which isolate serves the request — observed mixed for roughly two minutes after the rollback below. A single `curl` is therefore not a verification: it can read an un-propagated isolate and reject a good deployment, and one matching read only proves one isolate updated while traffic may still run the old code.
-
-Poll for at least three minutes and require several CONSECUTIVE matching reads before accepting the gate. Metamind's `scripts/deploy.sh` does this (`8173ddd`); a hand-run check must do the same.
-
-The deployment was only detectable because Phase 1's build-time provenance stamp was already in place. Under the previous `COMMIT=local` placeholder, `/health` would have reported `local` both before and after, and this would have been invisible.
-
-## Start from the verified baseline
-
-The following state was verified on 2026-07-27. Recheck it before operational work because deployments and remote refs can change.
-
-### Repository and release baseline
-
-| Repository state | Verified value |
-|---|---|
-| Understudy working baseline | `dev@e4b98e6824b2dbee078a7c57da37a11f389010b9` |
-| Understudy release baseline | `origin/master@4843b6bccd8e1028c8fb6dba7812d643a4106778` |
-| Understudy local `master` | Stale at `46b210f745793cbc3d57fb06c96b28a627552429`; never deploy it without refreshing remote refs |
-| Metamind release baseline | Clean `master@ee94790ddf92b8fabebba10a502e76005a57e17d` |
-| Metamind baseline CI | [Passing run](https://github.com/ProofOfTechOrg/metamind/actions/runs/30179532157) |
-| Published packages | `@understudy/protocol@0.8.0`, `@understudy/connector@0.5.1` |
-
-The package release is complete. Do not create another package release unless later work changes a published package.
-
-### Production deployment baseline
-
-| Service | Deployment | Version | Known state |
-|---|---|---|---|
-| Understudy | `b73220f0-8035-40d2-9987-243770d96306` | `41434382-ecdd-4f95-a27c-811c4337b6bd` | Migration `v1`; no unattended Durable Object bindings, telemetry binding, rate limiter, or rollout variables |
-| Metamind | `f85a53c6-7b90-4b6f-a427-2e8cef7df637` | `b7890ecc-b4c4-489f-a67f-3cafbca67b6a` | `COMMIT=local`; deployment provenance is not verifiable |
-
-### Operator prerequisites
-
-Real-Chromium verification works only under these conditions:
-
-- Chrome 125 or newer
-- One tenant-dedicated Chrome profile
-- Chrome startup set to **New Tab**
-- The production extension build, not WXT development mode
-- No DevTools attached to a controlled tab
-- An awake machine, browser, and network for each soak
-- Access to both GitHub repositories, both Cloudflare Workers, production D1, Worker secrets, and the canary profile
-
-## Phase 0: Freeze the release baseline
-
-Freeze branch and evidence state before implementation begins. Merge this runbook before any operational deployment.
-
-1. Refresh remote refs in each repository:
-
-   ```bash
-   git fetch --prune
-   git status --short
-   git rev-parse HEAD
-   git rev-parse origin/dev
-   git rev-parse origin/master
-   ```
-
-2. Confirm each working tree is clean. Resolve any output from `git status --short` before deployment.
-3. Merge feature work into `dev` through reviewed pull requests.
-4. Promote reviewed `dev` commits to `master` through a `dev → master` pull request.
-5. Never merge `master` back into `dev`.
-6. Merge the rollout-document pull request before Phase 1.
-7. Update this runbook in every later implementation and deployment pull request.
-
-Record the merged SHA for this runbook in Phase 0b. Do not copy the pre-merge `dev` SHA into that field.
-
-## Phase 1: Make Metamind compatible and recoverable
-
-Complete and deploy this phase while production remains in attended mode. Understudy’s current backend must continue to serve the attended proof during this phase.
-
-### Upgrade the Understudy client packages
-
-In Metamind, change `packages/worker/package.json` to:
-
-```json
-{
-  "@understudy/connector": "^0.5.1",
-  "@understudy/protocol": "^0.8.0"
-}
-```
-
-Run `pnpm install` to update `pnpm-lock.yaml`, then review the dependency diff. Do not publish new Understudy package versions unless their package code changes.
-
-### Add the mode configuration
-
-Add these non-secret bindings to both `wrangler.jsonc` files, `packages/worker/src/env.ts`, and generated Worker types:
-
-| Binding | Contract |
-|---|---|
-| `UNDERSTUDY_SESSION_MODE` | `attended` or `unattended`; default and initial production value is `attended` |
-| `UNDERSTUDY_DEVICE_ID` | Required UUID in unattended mode |
-| `UNDERSTUDY_ALLOWED_ORIGINS` | JSON array of canonical exact origins; maximum 32 |
-| `UNDERSTUDY_PROFILE_STATE_KEY` | Required non-secret account-state identifier in unattended mode |
-
-Set the synthetic canary origins to exactly:
-
-```json
-["https://example.com", "https://practice.expandtesting.com"]
-```
-
-Reject a record origin that is absent from this list before creating an Understudy session. Expanding production scope requires one reviewed change that updates both Metamind’s source-controlled allowlist and the extension’s local origin policy.
-
-The list binds BOTH modes whenever it is set, covers every origin the workflow visits (the record’s own and the portal it authenticates against), and is re-checked at each approved side-effect boundary so a run suspended across a policy narrowing cannot resume against origins the list no longer permits. Note the operational consequence: once Phase 1b deploys these canary origins while the mode is still `attended`, attended enrichment of any other origin is refused with `403 origin_not_allowed` until that origin is added by reviewed change. That is the intended fail-closed behavior, not a regression.
-
-### Create attended and unattended sessions correctly
-
-Attended creation must omit both `body` and `Content-Type`. Understudy treats any body, including `"{}"`, as an unattended request.
-
-Unattended creation must send the JSON request with:
-
-- `mode: "unattended"`
-- The configured device UUID
-- The exact allowed origins required by the record
-- The configured profile-state key
-
-If unattended creation returns `202`, poll its status URL every 2s for at most 30s. Accept only a connected `200` or `201`. Treat `410` as terminal. Treat a timeout or any other failure as an operational error.
-
-### Return a mode-discriminated enrichment response
-
-Change `POST /v1/intake/records/:id/enrich-website` to return these fields in both modes:
-
-- `workflowId`
-- `runId`
-- `sessionId`
-- `mode`
-- `status`
-- `approvalIds`
-
-Attended responses also return `webSocketUrl`. Unattended responses must never expose or require a session WebSocket URL.
-
-The response contract must discriminate on `mode`:
-
-```typescript
-type EnrichmentStartResponse = {
-  workflowId: string;
-  runId: string;
-  sessionId: string;
-  status: string;
-  approvalIds: string[];
-} & (
-  | { mode: "attended"; webSocketUrl: string }
-  | { mode: "unattended" }
-);
-```
-
-### Centralize connector outcome handling
-
-Handle protocol-2 outcomes in one shared path:
-
-| Outcome | Required handling |
-|---|---|
-| `pending` | Poll the same command ID |
-| `not_started` | Retry the same logical command and business idempotency key |
-| `timed_out` | Retry reads and dry runs only |
-| `unknown` | Never retry; fail the workflow and preserve audit evidence |
-
-Do not infer retry safety from an HTTP status alone. Use the connector’s typed outcome and `safeToRetry` contract.
-
-### Add durable browser-session leases
-
-Add `browser_session_leases` to `packages/worker/migrations/0001_init.sql` for new databases. Add the same schema as `packages/worker/sql/add-browser-session-leases.sql` for the existing production database. Keep Metamind’s single consolidated baseline migration; do not add a second file to `packages/worker/migrations/`.
-
-The table must contain:
-
-- `run_id`
-- `record_id`
-- `idempotency_key`
-- `mode`
-- `request_json`
-- Nullable `session_id`
-- `state`
-- Nullable `last_error`
-- `created_at`
-- `updated_at`
-
-Use this state machine:
-
-```text
-minting → active → cleanup_pending → released
-                                   ↘ abandoned
-```
-
-`released` means Understudy CONFIRMED cleanup with `204`. `abandoned` is a separate terminal state for a lease that provably owns nothing — Understudy refused the creation outright, or had already disposed of the session. The two are deliberately distinct: an operator auditing confirmed cleanups must not silently get rows where nothing was ever confirmed, and a lease left in `cleanup_pending` for a session that never existed would retry and alert forever, failing the ramp gate on what is ordinary, self-clearing device contention.
-
-Persist the mint intent before calling Understudy, and the session id before waiting for it to connect. A crash must not lose the business idempotency key or request needed to recover the mint; recording the id before the connect wait is what lets an interrupted creation be resolved with a `DELETE` instead of another creation.
-
-Classify a failed mint before cleaning up after it. A refusal (`409`, `429`, `503`) means nothing was created, so the lease is abandoned. Any other failure means the outcome is unknown and something may exist, so the lease is LEFT in `minting` for the sweep to replay and discover — moving it out disables the only path that can find that orphan.
-
-Never re-mint under a terminal lease that held a session. Flowsafe can forget a completed run once its retention window passes, so "no run found" is not proof that none ever ran; re-minting would silently re-execute the workflow's browser writes. Refuse with a conflict and require a fresh idempotency key.
-
-On workflow-start failure or a terminal FlowSafe status, move the lease to `cleanup_pending`. Terminal statuses are `success`, `failed`, `tripwire`, `canceled`, `bailed`, and `skipped`.
-
-Preserve leases for the nonterminal statuses `pending`, `running`, `waiting`, `suspended`, and `paused`.
-
-Extend the existing 15-minute maintenance cron to recover `minting` rows and retry `DELETE` for `cleanup_pending` rows:
-
-- Treat `204` as released
-- Treat `202` as cleanup still pending
-- Retain and alert on persistent `401`, `403`, `404`, or `5xx`
-- Never mark an unresolved cleanup as released
-- Use compare-and-clear updates so a stale sweep cannot overwrite newer state
-
-Apply the production D1 migration before deploying code that queries the table:
+# Finish the protocol-3 production rollout
+
+This runbook defines the release sequence after PR #24 merged the protocol-3 implementation into `dev`. Source integration and the local automated checks are complete. Automatic staging stops before upload because the `staging` GitHub environment has no `CLOUDFLARE_API_TOKEN`; no staging Worker change occurred. PR #26 corrected early failure evidence, and post-merge run `30886405702` uploaded an artifact for the same external credential failure. Staging credentials and provisioning, network disruption tests, publishing, production changes, destructive cleanup, canary acceptance, and the HTTPS Strict Transport Security (HSTS) apex rollout still require operator action.
+
+## Handoff baseline
+
+Use this table to establish the source and environment before you act:
+
+| Field | Recorded value |
+| --- | --- |
+| Integration branch | `dev` |
+| Integration pull request | PR #24, merged 2026-08-04 |
+| Feature head | `414aa35d30115e5e157d81e1abe3add88dfe9e21` |
+| Integration merge | `a35b8221111df6757ec6d87745cd7110e804536e` |
+| Deployment-evidence follow-up | PR #26, merged at `16eda20956f902e87baaf6d6c2ce7b84be87232e` |
+| Historical comparison base | `origin/dev` at `857e0e3ebb8312be3e260e7339968f602703afdf` |
+| Semantic tranche base | `554a09c53dd4a9b64755da38d0260d4da37fa3d2` (`feat: add guarded deployment workflow`) |
+| Release source | Current `origin/dev`; refresh it and resolve with `git rev-parse origin/dev` before acting |
+| Node.js | 24.16.0; repository minimum is 22 |
+| pnpm | 11.5.2; the root manifest pins this version |
+| Production state last inspected | 2026-08-04 for HTTP/HTTPS health; DNS inventory remains from 2026-08-02; refresh every external value before acting |
+
+The merged stack includes protocol 3, guarded deployment, and semantic elements. Do not split or rebase this stack onto the historical remote ref without re-running the compatibility review. Do not deploy a dirty tree or a later unreviewed commit.
+
+## Implemented release
+
+The coordinated release contains these versions:
+
+| Artifact | Target |
+| --- | --- |
+| `@understudy/protocol` | 0.9.0; wire protocol 3 |
+| `@understudy/connector` | 0.6.0 |
+| Extension | 0.2.0 |
+| Backend | 0.2.0 |
+
+The implementation removes the cloud vault, `fill_secret`, both MCP secret tools, legacy `usk_v1` acceptance, and OAuth grants without current device binding. It adds browser-bound authentication, direct extension pairing, versioned origin policy, suspended lease adoption, physical-window convergence, attended `idle`, provenance reporting, HSTS response headers, and bounded semantic-element capture, search, inspection, continuation, deltas, and live ref validation.
+
+## Verified local gates
+
+These results document the integration baseline above. A code or configuration change invalidates the relevant result.
+
+| Gate | Evidence | State |
+| --- | --- | --- |
+| Unit and integration tests | 2026-08-04: 783 tests; protocol 52, connector 29, extension 307 plus 3 release integration tests, backend 383 plus 9 deployment integration tests | Passed |
+| Typecheck and build | `pnpm typecheck` and `pnpm build` after all review fixes | Passed |
+| Dependency audit | 2026-08-04: 0 critical/high; 2 moderate and 2 low transitive advisories remain | Passed release threshold |
+| Local Chrome end-to-end | Semantic capture, ref validation, and worker-eviction recovery | Passed |
+| Store package | Pre-workflow `0.2.0` artifact SHA-256 `3b492a1608131088c607e5254317708165e8785c67ee73c393c40578fff9b54f` | Superseded; rebuild after the deployment changes |
+| Wrangler | Generated types current; deployment dry run completed without upload | Passed |
+| Review lanes | Independent clean-code, architecture, and quality-assurance reviews returned clean after fixes | Passed |
+| Integration workflows | PR #24 and PR #26 passed CI and merged; post-PR #26 CI run `30886405878` and Version run `30886405689` passed; release PR #25 is open | Passed |
+| Automatic staging deployment | Run `30883763461` exposed the missing token and absent failure artifact. After PR #26, run `30886405702` again stopped before upload, then successfully uploaded failed evidence for source `16eda20956f902e87baaf6d6c2ce7b84be87232e` | Blocked; no staging mutation |
+| Network baseline | Test A 10s and 30s passed; Test A 60s and 120s plus Test B 30s remain | Partial |
+| Production HSTS | 2026-08-04 probes found no HTTP upgrade and no HTTPS HSTS header; the 2026-08-02 DNS inventory found no apex address record | Pending |
+| Cloud-vault cleanup | No values, namespace, or production secrets were deleted | Pending |
+
+The store ZIP is ignored build output. Rebuild it from the merged release commit and record its new size and SHA-256 before submission.
+
+## Follow the release sequence
+
+Complete the remaining work in this order:
+
+| Step | Action | Required authority or input | Completion evidence |
+| ---: | --- | --- | --- |
+| 1 | Run the remaining pre-fix network baseline | No active soak; caller credential; exact device and origin; approval immediately before firewall or Tailscale mutation | Mode-0600 JSONL evidence outside Git |
+| 2 | Apply the deterministic reconnect result | Baseline evidence from step 1 | Selected branch recorded; any required code change reviewed and verified |
+| 3 | Add the missing staging-scoped `CLOUDFLARE_API_TOKEN`, provision staging, and rerun the automatic deployment; PR #24 is already merged | Staging GitHub-environment and Cloudflare authority | Scoped token present, staging secrets provisioned, merge SHA, and verified automatic deployment evidence |
+| 4 | Verify staging with the pinned staging extension | Staging account and dedicated Chrome profile | Pairing, OAuth/MCP, and hosted-control evidence |
+| 5 | Publish protocol 0.9.0 and connector 0.6.0 | Package-registry release authority | Registry versions and package integrity values |
+| 6 | Build, submit, and publish extension 0.2.0 | Chrome Web Store authority | Submitted ZIP, normalized content digest, published status, and source SHA in `store-release.json` |
+| 7 | Promote `dev` to `master` with production automation disabled | Repository write authority | Production gates pass and deployment reports disabled |
+| 8 | Deploy the protocol-3 compatibility backend manually | Production Cloudflare authority; validated mode-0600 inputs | Deployment evidence with matching source SHA and three matching health reads |
+| 9 | Enable routine production deployment | Production GitHub environment authority | `PRODUCTION_AUTODEPLOY_ENABLED=true` after verified cutover |
+| 10 | Upgrade the Metamind canary consumer and extension | Canary host and browser access | Version inventory and healthy control connection |
+| 11 | Execute the authentication and cloud-vault hard cut | Declared maintenance window and fresh destructive confirmation | Epoch evidence, revoked credentials, deleted vault inventory, removed secrets |
+| 12 | Re-pair browsers and reconnect MCP clients | Account owners and active browser profiles | New device-bound credentials and successful `tools/list` |
+| 13 | Run canary security and lifecycle acceptance | Approved test origin | Sanitized canary evidence |
+| 14 | Run the post-fix network matrix | Same authority as step 1 | Recovery and lease evidence for all three cases |
+| 15 | Complete expiry, soak, and traffic ramps | Production monitoring and rollback owner | 15-minute expiry, governed proof, soak, and ramp ledgers |
+| 16 | Finish apex HTTPS and HSTS preload | DNS, TLS, Cloudflare zone, and preload submission authority | HTTPS inventory, staged headers, preload eligibility, and pending or preloaded status |
+
+Do not combine steps 8 and 11 into one unobserved change. First prove that the compatibility deployment is healthy. Then start the separately confirmed hard-cut window.
+
+The GitHub `staging` environment exists, but its environment-secret inventory was empty when checked on 2026-08-04. Restrict it to `dev`, add a `CLOUDFLARE_API_TOKEN` secret scoped only to the staging Worker and its required resources, then provision the six staging Worker secrets with the backend command documented below. The separate `production` environment also exists with an empty secret inventory; restrict it to `master`, add a production-scoped token before deployment, and leave `PRODUCTION_AUTODEPLOY_ENABLED=false` until step 9. Never reuse either deployment token or any Worker runtime secret across targets.
+
+## Run the remaining network baseline
+
+Read `docs/network-blip-rollout-handoff.md` before running the harness. Confirm that no production soak is active. Ask for approval immediately before each firewall or Tailscale change.
+
+Keep credentials and raw evidence outside Git. Both files must use mode `0600`.
 
 ```bash
-pnpm exec wrangler d1 execute metamind --remote \
-  --file packages/worker/sql/add-browser-session-leases.sql
-pnpm exec wrangler d1 execute metamind --remote \
-  --command "SELECT name FROM sqlite_schema WHERE name='browser_session_leases'"
+export UNDERSTUDY_DEVICE_ID="00000000-0000-4000-8000-000000000001"
+export UNDERSTUDY_TEST_ORIGIN="https://allowed.example"
+export UNDERSTUDY_SOAK_CONFIRMED_INACTIVE=yes
+
+scripts/network-blip-harness.sh a 60 \
+  /absolute/private/caller-token.json \
+  /absolute/private/network-blip.jsonl
+scripts/network-blip-harness.sh a 120 \
+  /absolute/private/caller-token.json \
+  /absolute/private/network-blip.jsonl
+scripts/network-blip-harness.sh b 30 \
+  /absolute/private/caller-token.json \
+  /absolute/private/network-blip.jsonl
 ```
 
-Apply the additive file once. Save both command results as Phase 1 evidence.
+Apply exactly one result:
 
-### Update the production proof runner
+1. If any Test A recovery exceeds 30 seconds or loses its lease, make `chrome.alarms` authoritative for both WebSocket retry paths. Persist desired state, retry deadline, and bounded backoff. Retain `setTimeout` only for acceleration below 30 seconds.
+2. If every Test A case recovers within 30 seconds but Test B exceeds 30 seconds or has a worse lease outcome, keep only `https://understudy.proofof.tech`. Request a fresh connect ticket on every durable alarm, discard stale socket attempts, and treat the ticket request as the connectivity and Domain Name System (DNS) probe.
+3. If every baseline case recovers within 30 seconds, run sustained backgrounding with Chrome occluded and no local interaction. Fix the first failed layer shown by evidence.
 
-Update `packages/worker/scripts/enrich-browser-runbook.mjs` to support attended and unattended modes. Its self-test must cover both.
+Do not add a secondary control origin. If step 2 requires code changes, or step 3 exposes a defect, rerun the full repository gate and all three independent review lanes before merge.
 
-The unattended path must:
+## Merge and publish the source artifacts
 
-- Verify the configured device is online and has capacity
-- Create or replay the unattended lease
-- Poll creation until the session is connected
-- Avoid extension-token input
-- Avoid manual tab attachment
-- Verify cleanup and device usage after terminal workflow completion
-
-Keep the existing attended path and extension-token handling for attended proof only.
-
-### Stamp Metamind deployment provenance
-
-Replace the static `COMMIT=local` deployment path with an automated clean-tree deploy. The source-controlled deployment command must calculate the full SHA, reject a dirty tree, pass the SHA through Wrangler’s `COMMIT` variable, and include it in the deployment message.
-
-A deploy-time `--var` alone is not sufficient, because it stamps only the path that passes it. Metamind also auto-deploys its default branch through Cloudflare Workers Builds, whose deploy command is a bare `wrangler deploy` — that path would ship the `COMMIT` placeholder from `wrangler.jsonc` and silently un-stamp a previously stamped deployment, invalidating recorded evidence after the fact and with no signal. The commit is therefore ALSO baked into the bundle at build time (`packages/worker/vite.config.ts`, from `WORKERS_CI_COMMIT_SHA` or `git rev-parse HEAD`) and preferred by `/health`. Both deploy paths then report a real SHA.
-
-Confirm before Phase 1b that a merge to Metamind’s default branch cannot land an unstamped deployment over a stamped one — either the auto-deploy is disabled for the rollout, or it is running a build that carries the SHA.
-
-The automated command must implement this sequence:
+Before merge, require continuous integration or rerun this exact gate at the release head:
 
 ```bash
-metamind_release_sha="$(git rev-parse HEAD)"
-test -z "$(git status --short)"
-pnpm build
-test -z "$(git status --short)"
-pnpm exec wrangler deploy \
-  --var "COMMIT:$metamind_release_sha" \
-  --message "release $metamind_release_sha"
-```
-
-After deployment, verify provenance:
-
-```bash
-metamind_release_sha="$(git rev-parse HEAD)"
-curl --fail-with-body --silent \
-  https://metamind.proofof.tech/health |
-  jq -e --arg sha "$metamind_release_sha" \
-    '.status == "ok" and .commit == $sha'
-pnpm exec wrangler deployments status --json
-```
-
-Reject the deployment if `/health.commit` differs from the approved SHA.
-
-### Verify and deploy Phase 1
-
-Run the Metamind Worker lane from the Metamind repository:
-
-```bash
-pnpm --filter @repo/worker typecheck
-pnpm --filter @repo/worker test
-pnpm exec biome check packages/worker
-node packages/worker/scripts/enrich-browser-runbook.mjs --self-test
-pnpm build
-bash scripts/validate-build.sh
-git diff --check
-```
-
-Promote the reviewed Metamind change to `master`, deploy it with `UNDERSTUDY_SESSION_MODE=attended`, and rerun the existing attended production proof. Record:
-
-- The full Metamind SHA
-- CI URL
-- D1 migration result
-- Deployment and version IDs
-- `/health` result
-- Attended proof artifact and UTC completion time
-
-Do not begin Phase 2 until the attended proof passes.
-
-## Phase 2: Deploy the Understudy migration-v2 baseline
-
-Deploy migration `v2` with all unattended tenant flags off. This deployment becomes the rollback baseline for every later Understudy configuration deployment.
-
-### Verify the exact release source
-
-Refresh refs and check out the approved full SHA. Do not deploy the stale local `master`.
-
-Set `understudy_release_sha` to the full SHA approved in the ledger:
-
-```bash
-understudy_release_sha="full_approved_sha_here"
-git fetch --prune
-test -z "$(git status --short)"
-git cat-file -e "$understudy_release_sha^{commit}"
-git switch --detach "$understudy_release_sha"
-test "$(git rev-parse HEAD)" = "$understudy_release_sha"
-```
-
-Run from the Understudy repository:
-
-```bash
-pnpm install --frozen-lockfile
-pnpm build
 pnpm typecheck
 pnpm test
-pnpm --filter @understudy/backend exec wrangler deploy --dry-run \
-  --outdir /tmp/understudy-unattended-worker
-pnpm --filter @understudy/backend exec wrangler secret list
+pnpm build
+pnpm --filter @understudy/extension test:e2e
+pnpm --filter @understudy/extension build:store
+pnpm --filter @understudy/extension zip:store
+cd apps/backend
+pnpm exec wrangler types --check
+pnpm exec wrangler deploy --dry-run
 ```
 
-Confirm these six secret names exist:
+Use `.changeset/protocol-three-hard-cut.md` with the repository’s Changesets release flow. Confirm that the registry contains protocol 0.9.0 and connector 0.6.0 before upgrading consumers.
 
-- `AUTH_HMAC_SECRET`
-- `CALLER_TOKENS`
-- `EXTENSION_TOKENS`
-- `DEVICE_TOKENS`
-- `WS_TICKET_SECRET`
+After the staging checks and Version Packages merge, rebuild the Chrome Web Store package from the exact final `dev` commit. Submit that ZIP and wait for Web Store ID `lbmbdjjaodgipnleaggclnobbijpadee` to report `published`. Run `record:store-release` with the build commit, commit the resulting marker on `dev`, then promote `dev` to `master`. Do not use the staging extension ID for production pairing.
+
+## Deploy the compatibility backend
+
+Prepare four absolute paths outside the repository:
+
+- A new evidence path that does not exist
+- A mode-0600 protocol-3 `DEVICE_TOKENS` JSON file
+- A mode-0600 file containing the published extension ID
+- A mode-0600 file containing the current canary device credential
+
+Every static device entry must contain authoritative `allowedOrigins` and `policyVersion`. The deploy script validates the schema, source cleanliness, pnpm version, lockfile, canary credential digest, and immutable worktree before it asks for confirmation.
+
+Run the guarded deployment from the repository root:
+
+```bash
+pnpm --filter @understudy/backend deploy:production -- \
+  /absolute/private/deployment-evidence.json \
+  /absolute/private/device-tokens.json \
+  /absolute/private/extension-id.txt \
+  /absolute/private/canary-device-credential.txt
+```
+
+Type `DEPLOY` only after the script identifies the intended full source SHA. The script uploads validated `DEVICE_TOKENS` and `EXTENSION_ID`, deploys with a full-SHA tag and message, then requires three consecutive `/health` responses that match the source commit.
+
+Preserve the generated mode-0600 evidence outside Git. It separates the source release, compatibility-secret version, active Worker version, active deployment, dependency snapshot, and any secret-derived version.
+
+## Upgrade and verify the canary
+
+Upgrade the canary consumer to the published connector and protocol versions. Install the published extension 0.2.0 in the canary browser profile.
+
+Verify these compatibility-deployment properties before the hard cut:
+
+- `/health` reports the deployed source SHA, Worker version ID, and deployment timestamp
+- `fill_secret`, cloud-vault routes, and retired MCP tools fail closed
+- Existing non-secret attended reads continue where temporary protocol compatibility allows them
+- The canary device connects only to `https://understudy.proofof.tech`
+- Device inventory reconciles before the backend allocates new work
+- `device_hello` advertises `semantic-elements-v1` before the backend enables
+  semantic MCP tools for the canary
+- `tools/list` exposes input and output schemas for `browser_snapshot`,
+  `browser_find`, `browser_inspect`, and `browser_snapshot_next`
+- Structured output, compact fallback text, find, inspect, continuation,
+  same-document deltas, and stale-ref recovery work in both ChatGPT and Claude
+
+Stop here if the source SHA, active deployment, or canary inventory differs from the recorded evidence.
+
+## Execute the authentication and vault hard cut
+
+Declare a maintenance window. Resolve the exact affected account, OAuth grant, token, secret, and KV namespace inventory before requesting destructive confirmation. Never include credential or vault values in the evidence.
+
+Set the one-time authentication latch from `apps/backend`:
+
+```bash
+printf '%s' 'protocol-3-auth-hard-cut' | \
+  pnpm exec wrangler secret put AUTH_EPOCH_CUTOVER
+```
+
+Trigger an authenticated account-directory request. Verify that the durable cutover marker exists through behavior: every old `usk_v1`, old-epoch `usk_v2`, and pre-cutover OAuth grant must fail. A secret-version creation alone does not prove the Durable Object migration ran.
+
+List provider grants through the dashboard, revoke the pre-cutover grants, and revoke old API tokens. Confirm that device revocation invalidates bound access immediately even if OAuth KV cleanup has not completed.
+
+Remove the latch only after cutover evidence is complete:
+
+```bash
+pnpm exec wrangler secret delete AUTH_EPOCH_CUTOVER
+```
+
+Inventory the retired vault namespace before deletion:
+
+```bash
+pnpm exec wrangler kv namespace list
+pnpm exec wrangler kv key list \
+  --namespace-id retired_vault_namespace_id \
+  --remote
+```
+
+Replace `retired_vault_namespace_id` with the exact ID returned by the namespace inventory.
+
+Request fresh destructive confirmation that names the exact namespace ID, key count, and these two production secrets:
+
 - `VAULT_MASTER_KEY`
+- `VAULT_UPLOAD_PRIVATE_KEY`
 
-Do not print or record secret values.
+Delete only the inventoried vault keys. Delete the namespace only if the read-only inventory proves it serves no other binding or application. Do not use a wildcard or reuse the OAuth KV namespace.
 
-### Deploy with flags off
-
-Confirm the source-controlled configuration contains:
-
-```json
-{
-  "UNATTENDED_ENABLED_TENANTS": "[]",
-  "SAFE_WRITE_REQUIRED_TENANTS": "[]"
-}
-```
-
-Deploy with a message containing the full approved SHA:
+After the confirmed deletion, remove the retired secrets:
 
 ```bash
-understudy_release_sha="$(git rev-parse HEAD)"
-test -z "$(git status --short)"
-pnpm --filter @understudy/backend exec wrangler deploy \
-  --message "release $understudy_release_sha"
-pnpm --filter @understudy/backend exec wrangler deployments status --json
+pnpm exec wrangler secret delete VAULT_MASTER_KEY
+pnpm exec wrangler secret delete VAULT_UPLOAD_PRIVATE_KEY
 ```
 
-Read the active version ID from the status result, then inspect it:
+Record secret-derived Worker version IDs separately from the source deployment. Confirm that no dashboard vault route, upload key, vault KV binding, or server secret resolver is reachable after cleanup.
+
+## Re-pair browsers and reconnect MCP clients
+
+Re-pair each intended browser profile through the dashboard’s one-time external-messaging flow. A re-paired existing installation must rotate its device row and credential. A genuinely new Chrome profile must create a separate device.
+
+For every browser:
+
+- Set its authoritative general origins and wait for the exact policy acknowledgement
+- Create API tokens only after selecting that active browser
+- Complete new OAuth consent with S256 Proof Key for Code Exchange (PKCE) and the selected browser
+- Confirm device label and revocation state in API-token and OAuth-connection lists
+
+For ChatGPT, copy the canonical `/mcp` URL and open [ChatGPT Plugins](https://chatgpt.com/plugins). For Claude, copy `/mcp` and follow [Claude’s custom connector flow](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp). Keep command-line and JSON client configuration available for other clients.
+
+Exercise signed-out login, consent, cancellation, expired state, unsupported-client rejection, metadata refresh, and `tools/list` in the real clients. Do not treat backend unit tests as evidence that the external client user interface completed these flows.
+
+## Run canary acceptance
+
+Use an approved test origin.
+
+The canary must pass:
+
+- Pairing replay, expiry, concurrent redemption, credential rotation, and empty default origins
+- Online and offline policy changes, stale acknowledgement rejection, and policy widening only after acknowledgement
+- Known and ambiguous provisioning failures, close retry, late provision, orphan redelivery, and physical divergence
+- Same-epoch recovery, new-epoch adoption, capacity conflict, 15-minute expiry, worker eviction, and full Chrome restart
+- Attended deliberate detach, debugger detach, stale attachment rejection, and `idle` artifact clearing
+- Bounded semantic capture on a 10,000-element page, offscreen find,
+  same-process iframe, OOPIF, shadow DOM, custom click handlers, pagination,
+  deltas, worker eviction, and replaced-target rejection
+- Revoked browser, old epoch, old OAuth props, legacy token, retired route, retired command, and retired MCP-tool rejection
+
+Stop on any duplicate window or lease, stale detach acceptance, or credential surviving device revocation.
+
+## Run post-fix network and soak acceptance
+
+After the selected reconnect change and canary upgrade, run:
 
 ```bash
-understudy_version_id="active_version_uuid_here"
-pnpm --filter @understudy/backend exec wrangler versions view \
-  "$understudy_version_id" --json
+scripts/network-blip-harness.sh a 30 \
+  /absolute/private/caller-token.json \
+  /absolute/private/network-blip-post-fix.jsonl
+scripts/network-blip-harness.sh a 120 \
+  /absolute/private/caller-token.json \
+  /absolute/private/network-blip-post-fix.jsonl
+scripts/network-blip-harness.sh b 30 \
+  /absolute/private/caller-token.json \
+  /absolute/private/network-blip-post-fix.jsonl
 ```
 
-Verify the active version contains:
+Each case must recover within 30 seconds, produce a newer heartbeat, preserve or recover the exact lease without duplication, reach terminal cleanup, restore capacity, and send no credential to a secondary origin.
 
-- Migration tag `v2`
-- Exports for `SessionAgent`, `DeviceAgent`, and `TenantDeviceCoordinator`
-- Durable Object bindings `SESSION`, `DEVICE`, and `TENANT_CONTROL`
-- `ANALYTICS`
-- `RATE_LIMITER`
-- `VAULT`
-- All six required secrets
-- Quota configuration
-- Both rollout variables
+Then complete these production proofs:
 
-Then verify:
+1. Let a suspended lease reach the exact 15-minute adoption expiry and verify terminal `lost` plus exact orphan cleanup.
+2. Run the declared unattended soak with Chrome occluded and no local interaction.
+3. Complete the governed unattended proof with the release monitoring active.
+4. Ramp 1 record, then 5 records, then the full approved origin set.
+
+Record start and end times, source SHA, Worker version, extension version, device ID, policy version, lease outcomes, and stop-condition checks. Keep raw evidence outside Git.
+
+## Finish HTTPS, HSTS, and preload
+
+The last read-only inventory on 2026-08-02 found MX and TXT records at the apex, mail-related subdomains, and proxied hosts for Understudy, Metamind, Momo, and Dubai Parking. The apex had no A, AAAA, or CNAME record. Treat this as stale evidence and refresh the complete zone before changing HSTS.
+
+Complete the apex rollout in stages:
+
+1. Inventory every apex and subdomain record, including DNS-only, internal, mail, redirect, and delegated names.
+2. Give `proofof.tech` valid DNS, TLS, and an HTTP-to-HTTPS redirect.
+3. Make every hostname serve valid HTTPS for its intended route.
+4. Enable Cloudflare zone-wide Always Use HTTPS for proxied hosts.
+5. Ramp apex HSTS through 5 minutes, 1 day, 1 week, and 1 year. Record the start, end, and probe results for each stage.
+6. Add `includeSubDomains; preload` only after every hostname passes.
+7. Submit `proofof.tech` to [HSTS Preload](https://hstspreload.org/).
+
+Run these probes after each relevant stage:
 
 ```bash
-curl --fail-with-body \
-  https://understudy-backend.gcharang.workers.dev/health
+curl -sSI http://understudy.proofof.tech/health
+curl -sSI https://understudy.proofof.tech/health
+curl -fsS https://understudy.proofof.tech/health
+curl -fsS \
+  'https://hstspreload.org/api/v2/preloadable?domain=proofof.tech'
+curl -fsS \
+  'https://hstspreload.org/api/v2/status?domain=proofof.tech'
 ```
 
-Send one attended session request with no body and no `Content-Type`:
+Done means HTTP upgrades at the edge, every HTTPS response carries the intended HSTS policy, health matches the deployed SHA, preload eligibility reports no errors, and preload status becomes pending or preloaded.
 
-```bash
-curl --fail-with-body \
-  --request POST \
-  --header "Authorization: Bearer caller_token_here" \
-  --header "Idempotency-Key: 00000000-0000-4000-8000-000000000021" \
-  https://understudy-backend.gcharang.workers.dev/v1/sessions
-```
+An `includeSubDomains` header on `understudy.proofof.tech` does not affect sibling hosts. Preload submission requires the registrable apex and every descendant to meet the HTTPS contract.
 
-Confirm it succeeds, then rerun the Metamind attended proof.
+## Record final evidence
 
-Record the exact active version ID as `UNDERSTUDY_V2_FLAGS_OFF_VERSION` in the Phase 2 ledger row and operator record. Also record the deployment ID, approved SHA, status JSON, health result, and attended proof.
+Close the handoff only after the operator records:
 
-The initial `v1 → v2` migration is a stop-and-forward-fix boundary. Do not attempt to remove `v2` or roll back to the current `v1` version.
+- Pull request URL and merge SHA
+- Published protocol and connector versions plus integrity values
+- Extension artifact SHA-256, submitted version, review state, and published ID
+- Pre-fix and post-fix network JSONL evidence paths and sanitized verdicts
+- Deployment source SHA, Worker version ID, active deployment, secret-derived versions, pnpm version, and lockfile SHA-256
+- Authentication epoch cutover evidence and old-credential rejection results
+- Exact vault namespace and key counts before and after deletion; never record values
+- Re-paired device IDs, labels, policy versions, and revoked predecessor state
+- Real-client OAuth and `tools/list` results
+- Canary, 15-minute expiry, soak, governed proof, and traffic-ramp verdicts
+- DNS inventory, HTTPS probes, HSTS stage dates, preload eligibility, and final preload status
 
-## Phase 3: Provision and accept the canary device
+## Stop and rollback safely
 
-Use one enrolled, tenant-dedicated production profile for acceptance. Build the extension from the same approved Understudy SHA deployed in Phase 2.
+Stop the rollout on any credential surviving revocation, policy widening before acknowledgement, duplicate lease or window, unmatched health SHA, failed HSTS probe, or substantive review finding.
 
-### Build and load the extension
+Rollback must not restore `fill_secret`, cloud-vault routes, `usk_v1`, pre-cutover OAuth props, or a secondary credential-bearing origin. Disable new leases, terminalize or suspend active assignments with exact fences, preserve external evidence, and fix the failing release layer.
 
-Run:
+## Website credential storage
 
-```bash
-pnpm --filter @understudy/protocol build
-pnpm --filter @understudy/extension typecheck
-pnpm --filter @understudy/extension test
-pnpm --filter @understudy/extension build
-```
-
-Load `apps/extension/.output/chrome-mv3/` through `chrome://extensions`. Do not use a development build.
-
-### Enroll the canary
-
-Provision one device UUID and one raw credential. Store only the credential’s SHA-256 digest in `DEVICE_TOKENS`.
-
-Enroll the dedicated profile with exactly:
-
-- `https://example.com`
-- `https://practice.expandtesting.com`
-
-Confirm the device reports:
-
-- Protocol 2
-- Expected extension and browser versions
-- Capacity 2
-- Usage 0
-- A recent heartbeat
-
-After the upgraded Metamind connector is live, deploy this Understudy configuration:
-
-```json
-{
-  "UNATTENDED_ENABLED_TENANTS": "[\"metamind\"]",
-  "SAFE_WRITE_REQUIRED_TENANTS": "[\"metamind\"]"
-}
-```
-
-Do not use `"*"`.
-
-Record the allowlist deployment and version IDs before running acceptance.
-
-### Run the Chromium acceptance suite
-
-Execute every scenario in [`apps/extension/RUNBOOK.md`](../apps/extension/RUNBOOK.md):
-
-- Two-tab routing isolation
-- Capacity failure
-- Origin collision failure
-- Profile-state collision failure
-- Redirect containment
-- Paused-popup containment
-- One-slot cleanup
-- Extension service-worker eviction
-- Chrome restart
-- Unknown write outcome
-- Device credential rotation
-- Hard and idle expiry
-- Attended compatibility
-
-Stop the rollout on any cross-tab routing, duplicate tab, capacity leak, unexpected recovery, origin escape, expiry mismatch, or granted write replay.
-
-### Run the read-only soak
-
-Run the complete 24-hour read-only soak. Do not proceed if any event remains unexplained:
-
-- `command_unknown`
-- Duplicate controlled tab
-- Capacity leak
-- Unexpected browser recovery
-- Origin escape
-- Hard-expiry or idle-expiry mismatch
-
-Record the device acceptance operator record, extension SHA, Understudy deployment and version IDs, start and end timestamps, telemetry, and final device usage.
-
-## Phase 4: Switch Metamind to unattended and prove governance
-
-Switch only the synthetic canary workflow. FlowSafe remains the approval authority, and Breakwater remains the connector governance and audit boundary.
-
-### Configure and deploy Metamind
-
-Set production Metamind to:
-
-```json
-{
-  "UNDERSTUDY_SESSION_MODE": "unattended",
-  "UNDERSTUDY_DEVICE_ID": "enrolled_canary_uuid_here",
-  "UNDERSTUDY_ALLOWED_ORIGINS":
-    "[\"https://example.com\",\"https://practice.expandtesting.com\"]",
-  "UNDERSTUDY_PROFILE_STATE_KEY": "metamind-practice-account"
-}
-```
-
-Verify the Phase 1 D1 lease migration before deploying. Do not rerun the additive SQL if the table exists:
-
-```bash
-pnpm exec wrangler d1 execute metamind --remote \
-  --command "SELECT name FROM sqlite_schema WHERE name='browser_session_leases'"
-```
-
-Deploy a clean, approved Metamind `master` SHA through the stamped deployment command. Confirm `/health.commit` equals that full SHA.
-
-### Run the governed unattended proof
-
-The proof must complete every step:
-
-1. Create or replay the unattended lease.
-2. Reach connected status without manual tab attachment.
-3. Produce both dry-run previews.
-4. Suspend at the FlowSafe approval.
-5. Prove no real write occurred before approval.
-6. Approve with the expected actor and suspension fingerprint.
-7. Read the public page.
-8. Type the non-secret username.
-9. Fill the vaulted password.
-10. Observe the authenticated marker.
-11. Persist enrichment evidence.
-12. Correlate FlowSafe, Breakwater, Metamind audit, Understudy session, and command IDs.
-13. Reach a terminal workflow state.
-14. Confirm `DELETE` reaches `204`.
-15. Confirm device usage returns to zero.
-16. Confirm the lease row reaches `released`.
-
-Fail the gate if the run retries an unknown outcome, writes before approval, loses audit correlation, or leaves a stale lease.
-
-### Store the proof evidence
-
-Store the proof artifact with mode `0600`. It must contain no raw credentials, tokens, secret values, password text, or credential-bearing URLs.
-
-Record:
-
-- Artifact path and SHA-256 hash
-- Proof start and end timestamps
-- Understudy and Metamind full release SHAs
-- Both deployment IDs
-- Both version IDs
-- D1 migration evidence
-- Session, command, workflow, run, approval, and audit correlation IDs
-- Final lease state and device usage
-
-Update the Phase 4 ledger row in the same evidence pull request.
-
-## Phase 5: Ramp allowlisted production traffic
-
-Add a real website only when its exact origin appears in both Metamind’s source-controlled allowlist and the extension enrollment. Do not use `"*"` or dashboard-only configuration.
-
-Keep execution sequential while all workflows use `metamind-practice-account`. The shared profile-state key is an intentional account-concurrency fence.
-
-### Stage 1: Run one record
-
-Run one operator-selected production record. Observe it for 2 hours.
-
-### Stage 2: Run five records
-
-After Stage 1 passes, run five production records sequentially. Observe them for 8 hours.
-
-### Stage 3: Enable all reviewed origins
-
-After Stage 2 passes, enable all traffic for the reviewed allowlisted origins. Observe it for 24 hours.
-
-### Apply every ramp gate
-
-Require all conditions at each stage:
-
-- No unexpected unknown write
-- No retry after an unknown outcome
-- No write before approval
-- No stale `minting`, `active`, or `cleanup_pending` lease after a terminal workflow
-- Device usage returns to zero
-- No origin-policy rejection for an approved origin
-- No cross-tab routing
-- No duplicate controlled tab
-- No unexpected browser recovery
-- Correct FlowSafe decision and Breakwater audit correlation
-- Expected session creation, provisioning, release, and expiry telemetry
-- No material increase in Worker error rate or handler duration
-
-Before each stage, record the comparison interval and numeric error-rate and handler-duration thresholds. Do not choose a threshold after observing the stage.
-
-Record the Analytics Engine result with this query:
-
-```sql
-SELECT
-  blob1 AS event,
-  blob2 AS outcome,
-  count() AS total
-FROM understudy_telemetry
-WHERE timestamp > NOW() - INTERVAL '1' DAY
-GROUP BY event, outcome
-ORDER BY event, outcome
-```
-
-Run the query through the [Analytics Engine SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/). Preserve the query, UTC interval, raw result, and operator interpretation with each stage’s evidence.
-
-Do not advance a stage on an unexplained anomaly. Set the current gate to `Blocked`, attach the evidence, and either fix forward or execute rollback.
-
-## Phase 6: Close the rollout
-
-Close the rollout only after the all-allowlisted 24-hour soak passes.
-
-1. Leave `UNATTENDED_ENABLED_TENANTS=["metamind"]`.
-2. Leave `SAFE_WRITE_REQUIRED_TENANTS=["metamind"]`.
-3. Do not switch either flag to wildcard enablement.
-4. Fill every ledger field with full SHAs, CI URLs, deployment and version IDs, D1 evidence, device acceptance, telemetry, proof artifacts, and UTC timestamps.
-5. Verify the recorded rollback version still exists among Cloudflare’s available Worker versions.
-6. Mark Phase 6 `Passed`.
-7. Move optional future work into separate issues.
-
-Do not convert a failed release gate into a TODO.
-
-## Roll back safely
-
-Migration `v2` is additive and irreversible. Cloudflare blocks rollback when a Durable Object class lifecycle change separates the active and target versions. The current migration-`v1` production version is therefore not a valid rollback target after `v2` deploys. See [Cloudflare Worker rollback constraints](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
-
-Execute rollback in this order:
-
-1. Switch Metamind back to `UNDERSTUDY_SESSION_MODE=attended`.
-2. Roll Understudy back to `UNDERSTUDY_V2_FLAGS_OFF_VERSION`, or redeploy its exact approved source state.
-3. Confirm new unattended leases are disabled.
-4. `DELETE` every active unattended lease and poll each `202` until `204`.
-5. Let the durable sweeper retain and retry unresolved cleanup.
-6. Preserve migration `v2`, coordinator data, audit evidence, and unknown-outcome records.
-7. Never replay a command with an unknown external outcome.
-8. Rerun the attended production proof.
-9. Mark affected ledger gates `Rolled back` with deployment IDs, evidence, UTC time, and owner.
-
-Use the recorded version ID:
-
-```bash
-UNDERSTUDY_V2_FLAGS_OFF_VERSION="version_uuid_here"
-pnpm --filter @understudy/backend exec wrangler rollback \
-  "$UNDERSTUDY_V2_FLAGS_OFF_VERSION" \
-  --message "rollback to migration-v2 flags-off baseline"
-pnpm --filter @understudy/backend exec wrangler deployments status --json
-```
-
-If Cloudflare refuses the rollback, stop. Confirm the version’s exports, migrations, and bindings. Fix forward from migration `v2`; never remove its Durable Object classes.
-
-Rollback is complete only when attended proof passes, no new unattended lease can start, all resolvable leases reach `released`, and unresolved leases remain durable with alerts.
-
-## Verify implementation changes
-
-Run the full Understudy checks for any Understudy implementation or configuration change:
-
-```bash
-pnpm build
-pnpm typecheck
-pnpm test
-git diff --check
-```
-
-Run the Metamind Worker lane for every Metamind implementation or configuration change:
-
-```bash
-pnpm --filter @repo/worker typecheck
-pnpm --filter @repo/worker test
-pnpm exec biome check packages/worker
-node packages/worker/scripts/enrich-browser-runbook.mjs --self-test
-pnpm build
-bash scripts/validate-build.sh
-git diff --check
-```
-
-The required automated scenarios are:
-
-- Attended creation sends no request body and works with old and new Understudy backends
-- Unattended creation validates exact origins, device UUID, profile key, idempotent replay, `202` polling, terminal status, and timeout
-- Attended responses contain `webSocketUrl`; unattended responses omit it
-- Pending commands poll the same ID
-- Not-started retries reuse the logical key
-- Unknown outcomes never retry
-- Timed-out writes never retry automatically
-- Crashes after mint intent, Understudy creation, FlowSafe start, terminal cleanup, and compare-and-clear converge without losing or double-releasing a lease
-- Cleanup handles `DELETE 202 → 204`, transient `5xx`, and terminal workflow states
-- The proof-runner self-test covers both modes
-- `/health.commit` matches the deployed full SHA
-- Existing Metamind and Understudy tests remain green
-
-## Preserve rollout decisions
-
-These decisions remain in force until a reviewed change updates this runbook:
-
-- **Canonical runbook**: Keep execution details here so the technical plan remains a conceptual architecture document
-- **Metamind proof**: Require a real governed consumer to prove FlowSafe, Breakwater, audit correlation, and cleanup together
-- **Attended toggle**: Preserve it until rollout closes so consumer rollback does not depend on unattended recovery
-- **Exact origin allowlists**: Keep Metamind and extension policy reviewable and identical
-- **Durable D1 cleanup**: Use persisted leases and the existing maintenance cron so Worker crashes cannot lose cleanup work
-- **Staged ramp**: Use `1 → 5 → all` to constrain blast radius and require evidence between stages
-- **Source-controlled variables**: Make each production configuration reviewable and reproducible
-- **Migration-`v2` baseline**: Establish a flags-off version because Cloudflare cannot roll back across the class lifecycle change
-
-The rollout rejected:
-
-- **Immediate unattended-only cutover**: It removes the attended recovery path before unattended proof exists
-- **Best-effort cleanup**: Idle expiry cannot replace durable ownership and explicit release
-- **Arbitrary record origins**: Dynamic policy would bypass source review and extension enrollment
-- **Wildcard tenant enablement**: It expands the failure domain beyond the proven consumer
-- **Dashboard-only configuration**: It breaks reproducibility and review
-- **Direct rollback to migration `v1`**: Cloudflare blocks the incompatible Durable Object lifecycle rollback
-
-## Keep excluded work out of the rollout
-
-Do not add these features while executing this runbook:
-
-- Automated extension distribution or enrollment
-- Dynamic fleet or origin-policy administration
-- Cross-tenant profiles
-- Storage isolation between tabs in one profile
-- More than two controlled tabs per device
-- New browser providers
-- Local daemons
-- Automatic URL restoration
-- New package releases unless package code changes
-- Changes to Metamind’s primary intake workflow
-- Any Gmail send path
-
-These exclusions do not waive release gates or permit temporary unsafe behavior.
-
-## Appendix: current-state anchors
-
-These anchors pin the initial edit targets. Understudy snippets are from `e4b98e6824b2dbee078a7c57da37a11f389010b9`. Metamind snippets are from `ee94790ddf92b8fabebba10a502e76005a57e17d`. Re-read each file and symbol before editing because line numbers and surrounding code will drift.
-
-### Release flow is complete
-
-`README.md`, `Release published packages`:
-
-```markdown
-1. Merge `Version Packages` into `dev`.
-2. Verify the versioned `dev` commit.
-3. Open and merge a promotion pull request from `dev` to `master`.
-```
-
-This supports the Phase 0 decision to avoid another package release unless package code changes.
-
-### Understudy distinguishes attended creation by an absent body
-
-`apps/backend/src/index.ts`, `POST /v1/sessions`:
-
-```typescript
-if (c.req.raw.body === null) {
-```
-
-Metamind currently violates that contract in `packages/worker/src/intake/browser-connectors.ts`, `createBrowserSession`:
-
-```typescript
-headers: {
-  "content-type": "application/json",
-  authorization: `Bearer ${config.UNDERSTUDY_TOKEN}`,
-  "idempotency-key": idempotencyKey,
-},
-body: "{}",
-```
-
-Implement attended mode with no `body` property and no `content-type` header. Implement unattended mode with the JSON body and header.
-
-### Metamind uses older client packages
-
-`packages/worker/package.json`:
-
-```json
-		"@understudy/connector": "^0.4.0",
-		"@understudy/protocol": "^0.6.0",
-```
-
-Upgrade these dependencies to the Phase 1 versions and update the lockfile.
-
-### The enrichment route always exposes an attended socket
-
-`packages/worker/src/routes/intake.ts`, `POST /records/:id/enrich-website`:
-
-```typescript
-return c.json(
-  {
-    workflowId: LEAD_ENRICH_BROWSER_WORKFLOW_ID,
-    ...started,
-    webSocketUrl: browserWebSocketUrl(c.env, started.sessionId),
-  },
-  202,
-);
-```
-
-Replace this shape with the mode-discriminated response from Phase 1.
-
-### Durable recovery has a reusable pattern
-
-`packages/worker/src/intake/resume-recovery.ts`, resume sweep:
-
-```typescript
-		const parked = await listResumeRecoveries(env.DB);
-		for (const entry of parked) {
-			try {
-				await enqueueJobs(env, [
-					{
-						kind: "resume",
-						recordId: entry.recordId,
-						record: entry.record as ApprovalRecord,
-						attempt: 1,
-					},
-				]);
-				await clearResumeRecovery(env.DB, entry.recordId, entry.recordJson);
-```
-
-Reuse its durable marker, retry containment, and compare-and-clear pattern for browser-session leases.
-
-### Metamind deployment provenance is not stamped
-
-Both Metamind Wrangler configurations currently contain:
-
-```json
-		"VERSION": "0.0.0-dev",
-		"COMMIT": "local",
-```
-
-The live Worker also reports `COMMIT=local`. Phase 1 must replace this deployment path before unattended proof evidence is accepted.
-
-### Understudy source and production infrastructure differ
-
-`apps/backend/wrangler.jsonc` declares:
-
-```json
-{ "name": "DEVICE", "class_name": "DeviceAgent" },
-{ "name": "TENANT_CONTROL", "class_name": "TenantDeviceCoordinator" }
-```
-
-It also declares:
-
-```json
-{
-  "tag": "v2",
-  "new_sqlite_classes": ["DeviceAgent", "TenantDeviceCoordinator"]
-}
-```
-
-The production baseline remains on migration `v1` with only `SessionAgent`. This difference makes Phase 2 the first infrastructure deployment and makes the `v2`, flags-off version the first safe rollback target.
+Understudy stores no website passwords, API tokens, or payment data in the extension or service. Sign in to each website in your own browser so agents can reuse the session. See the [website credential storage decision](../DEFERRED.md#website-credential-storage).

@@ -1,4 +1,4 @@
-export type WsStatus = "connecting" | "open" | "closed";
+export type WsStatus = "idle" | "connecting" | "open" | "closed";
 
 export type LogLevel = "info" | "warn" | "error";
 
@@ -38,10 +38,16 @@ export interface ConfigureProfileMsg {
   deviceId: string;
   deviceCredential: string;
   originPolicy: string[];
+  policyVersion: number;
 }
 
 export interface StopAllMsg {
   type: "stopAll";
+}
+
+export interface PairingDecisionMsg {
+  type: "confirmPairing" | "cancelPairing";
+  confirmationId: string;
 }
 
 export type PanelMsg =
@@ -50,12 +56,39 @@ export type PanelMsg =
   | DetachMsg
   | SetWsUrlMsg
   | ConfigureProfileMsg
-  | StopAllMsg;
+  | StopAllMsg
+  | PairingDecisionMsg;
+
+export type PairingPhase = "pairing" | "success" | "error";
+
+/**
+ * Why the client is suppressing reconnects: a persisted ControlBlock reason
+ * or a revoked credential. Owned here (the message shape) so the side panel
+ * and profile-client agree on the exact set and every reason gets copy.
+ */
+export type ProfileBlockReason =
+  | "replaced"
+  | "terminal_close"
+  | "ticket_rejected"
+  | "invalid_ticket"
+  | "credential_revoked";
+
+export interface PairingState {
+  phase: PairingPhase;
+  message?: string;
+  closingPreviousSessions?: true;
+}
+
+export interface PairingConfirmation {
+  id: string;
+  serviceHost: string;
+  replacesHost: string | null;
+}
 
 export interface StateMsg {
   type: "state";
   wsStatus: WsStatus;
-  wsUrl: string;
+  wsUrl: string | null;
   attached: AttachedTab | null;
   profileStatus: "disabled" | "connecting" | "connected" | "error";
   controlledTabs: number;
@@ -64,7 +97,13 @@ export interface StateMsg {
     unattendedEnabled: boolean;
     deviceId: string;
     originPolicy: string[];
+    policyVersion: number;
   } | null;
+  /** Progress of the most recent side-panel pairing attempt, if any. */
+  pairing?: PairingState;
+  pairingConfirmation?: PairingConfirmation;
+  /** Why profileStatus is "error", when the client knows the reason. */
+  profileStatusReason?: ProfileBlockReason;
   logs: LogEntry[];
 }
 

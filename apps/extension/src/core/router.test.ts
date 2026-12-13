@@ -8,6 +8,10 @@ interface MockSession {
   tabId: number;
   snapshotA11y: Mock;
   screenshot: Mock;
+  captureElements: Mock;
+  findElements: Mock;
+  inspectElements: Mock;
+  continueElements: Mock;
   click: Mock;
   type: Mock;
   key: Mock;
@@ -22,6 +26,10 @@ function createMockSession(): MockSession {
     tabId: 7,
     snapshotA11y: vi.fn(),
     screenshot: vi.fn(),
+    captureElements: vi.fn(),
+    findElements: vi.fn(),
+    inspectElements: vi.fn(),
+    continueElements: vi.fn(),
     click: vi.fn(),
     type: vi.fn(),
     key: vi.fn(),
@@ -36,12 +44,21 @@ function asSession(mock: MockSession): CdpSession {
   return mock as unknown as CdpSession;
 }
 
-function stubBrowserTabs(): { get: Mock; query: Mock; update: Mock } {
+function stubBrowserTabs(): {
+  get: Mock;
+  query: Mock;
+  sendCommand: Mock;
+  update: Mock;
+} {
   const get = vi.fn();
   const query = vi.fn();
+  const sendCommand = vi.fn(async () => ({ targetInfo: {} }));
   const update = vi.fn();
-  vi.stubGlobal("browser", { tabs: { get, query, update } });
-  return { get, query, update };
+  vi.stubGlobal("browser", {
+    debugger: { sendCommand },
+    tabs: { get, query, update },
+  });
+  return { get, query, sendCommand, update };
 }
 
 afterEach(() => {
@@ -84,6 +101,108 @@ describe("routeCommand", () => {
 
     expect(mock.screenshot).toHaveBeenCalledWith("c-shot");
     expect(result).toEqual(event);
+  });
+
+  it("routes every semantic operation with its bounded inputs", async () => {
+    const mock = createMockSession();
+    const response = {
+      type: "elements_result",
+      commandId: "semantic",
+      operation: "snapshot",
+      status: "error",
+      reason: "capture_failed",
+      retryable: true,
+    } as const;
+    mock.captureElements.mockResolvedValue(response);
+    mock.findElements.mockResolvedValue({ ...response, operation: "find" });
+    mock.inspectElements.mockResolvedValue({ ...response, operation: "inspect" });
+    mock.continueElements.mockResolvedValue({ ...response, operation: "next" });
+
+    await routeCommand(
+      {
+        type: "capture_elements",
+        commandId: "semantic",
+        scope: "viewport",
+        view: "interactive",
+        limit: 80,
+        changesOnly: false,
+      },
+      asSession(mock),
+    );
+    await routeCommand(
+      {
+        type: "find_elements",
+        commandId: "semantic",
+        query: "Pay",
+        roles: ["button"],
+        match: "contains",
+        includeHidden: false,
+        limit: 20,
+      },
+      asSession(mock),
+    );
+    await routeCommand(
+      {
+        type: "inspect_elements",
+        commandId: "semantic",
+        ref: "ref",
+        depth: 3,
+        limit: 80,
+        includeBounds: true,
+      },
+      asSession(mock),
+    );
+    await routeCommand(
+      { type: "continue_elements", commandId: "semantic", cursor: "cursor" },
+      asSession(mock),
+    );
+
+    expect(mock.captureElements).toHaveBeenCalledWith(
+      "semantic",
+      "viewport",
+      "interactive",
+      80,
+      false,
+    );
+    expect(mock.findElements).toHaveBeenCalledWith(
+      "semantic",
+      "Pay",
+      ["button"],
+      "contains",
+      false,
+      20,
+    );
+    expect(mock.inspectElements).toHaveBeenCalledWith(
+      "semantic",
+      "ref",
+      3,
+      80,
+      true,
+    );
+    expect(mock.continueElements).toHaveBeenCalledWith("semantic", "cursor");
+  });
+
+  it("returns a strict semantic failure when no CDP session is active", async () => {
+    await expect(
+      routeCommand(
+        {
+          type: "capture_elements",
+          commandId: "semantic",
+          scope: "viewport",
+          view: "interactive",
+          limit: 80,
+          changesOnly: false,
+        },
+        null,
+      ),
+    ).resolves.toEqual({
+      type: "elements_result",
+      commandId: "semantic",
+      operation: "snapshot",
+      status: "error",
+      reason: "capture_failed",
+      retryable: true,
+    });
   });
 
   it("rejects a result whose complete WebSocket frame exceeds the session limit", async () => {
@@ -265,18 +384,26 @@ describe("routeCommand", () => {
   });
 
   it("returns only the session-owned tab for get_tabs", async () => {
-    const { get, query } = stubBrowserTabs();
+    const { get, query, sendCommand } = stubBrowserTabs();
     get.mockResolvedValue({
       id: 7,
-      url: "https://owned.example/",
-      title: "Owned",
       active: false,
+    });
+    sendCommand.mockResolvedValue({
+      targetInfo: {
+        url: "https://owned.example/",
+        title: "Owned",
+      },
     });
     const cmd: Command = { type: "get_tabs", commandId: "c-tabs" };
 
     const result = await routeCommand(cmd, asSession(createMockSession()));
 
     expect(get).toHaveBeenCalledWith(7);
+    expect(sendCommand).toHaveBeenCalledWith(
+      { tabId: 7 },
+      "Target.getTargetInfo",
+    );
     expect(query).not.toHaveBeenCalled();
     expect(result).toEqual({
       type: "tabs_result",

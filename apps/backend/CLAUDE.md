@@ -1,38 +1,42 @@
-# CLAUDE.md
+# Backend contributor map
 
-## Overview
+The backend is a Hono Cloudflare Worker with Durable Objects for accounts, devices, tenants, sessions, and Model Context Protocol (MCP) connections.
 
-Cloudflare Worker (Hono) + one Agents-SDK Durable Object per session (`SessionAgent`). The consumer-facing command API for M3; the backend peer to the M2 extension.
+## Primary files
 
-## Files
-
-| File | What | When to read |
+| Path | What | When to read |
 | --- | --- | --- |
-| `README.md` | Architecture, decision rationale, invariants (invisible knowledge) | Understanding why the service is structured this way |
-| `package.json` | Scripts (`dev`/`deploy`/`typecheck`/`test`), deps (hono, agents, zod ^4) | Adding a dep, changing a script |
-| `wrangler.jsonc` | Worker config: `SESSION` DO binding, `VAULT` KV binding, required secrets, compat date/flags | Changing bindings, deploying, adding a secret |
-| `tsconfig.json` | TS config (workers-types, bundler resolution, strict) | Adjusting compiler options |
-| `vitest.config.ts` | Workers-pool test config (`@cloudflare/vitest-pool-workers`); imports `./test/tokens` | Adjusting test runner/pool config |
-| `.dev.vars.example` | Template for local `wrangler dev` secrets; matches `stub-consumer.mjs` defaults | Setting up local dev |
-| `.secrets.production.env` | Operator-local backup of the DEPLOYED worker's secrets (gitignored via `.secrets*`; absent in a fresh clone; the worker is canonical) | Recovering/rotating prod secrets — see README "Secrets" |
-| `src/index.ts` | Worker entry: Hono app (`/v1/sessions*`, `/health`) + `routeAgentRequest` with pre-accept WS/HTTP auth hooks (`gateAgentRequest`) + `DispatchOutcome`→status mapping; re-exports `SessionAgent` | Adding/changing a route, changing auth order, changing failure statuses |
-| `src/session.ts` | `SessionAgent` — the per-session Durable Object: WS auth, event routing, `dispatch`/`fillSecret` RPCs (typed `DispatchOutcome`, write-replay cache) | Changing session lifecycle, dryRun behavior, fill_secret dispatch, idempotent replay |
-| `src/coordinator.ts` | `SessionCoordinator` — portable command↔event correlation interface + failure-prefix constants, no Cloudflare imports | Understanding the portable seam, swapping the CF impl |
-| `src/coordinator-cf.ts` | `CfSessionCoordinator` — CF impl: pending map (+ duplicate-in-flight guard) + persisted awaiting-marker + hibernation reconciliation | Debugging a stuck/timed-out command, hibernation edge cases |
-| `src/auth.ts` | Caller bearer-token auth, fresh/idempotent sessionId minting, HMAC tenant scope, extension-token verification | Changing auth, session creation, token types, or 401/404 behavior |
-| `src/secrets.ts` | `resolveSecret` — vault lookup only, no dispatch | Changing the vault backend, debugging secret resolution failures |
-| `src/vault.ts` | AES-256-GCM envelope codec + `EncryptedKvVault`/`createVault` — KV holds ciphertext only | Changing the envelope format/key handling (mirror `scripts/vault-put.mjs`) |
-| `src/base64url.ts` | base64url codec shared by auth.ts and vault.ts | Rarely — codec changes |
-| `src/types.ts` | Shared `Env`, `SessionState` (incl. `completedWrites`), `SessionStatus`, `VaultBinding`, `DispatchOutcome` | Adding a binding, changing DO state shape, changing the RPC outcome union |
-| `scripts/stub-consumer.mjs` | Throwaway Node runbook harness (not a workspace member) driving the API against a real extension | Running the attended M3 end-to-end verification |
-| `scripts/vault-put.mjs` | Seeds one vault secret as an envelope via `wrangler kv key put` (plaintext from stdin; `--local` for dev) | Seeding/rotating vault values (never raw `kv key put`) |
-| `test/service.test.ts` | Hono route tests: auth, tenant scoping, idempotent session minting, dryRun, fill_secret routing, pre-accept WS gate, write replay | Verifying/extending the command API |
-| `test/session.test.ts` | `SessionAgent`/coordinator tests: in-DO WS auth (defense in depth), onClose stamping, resolve correlation, hibernation-resume | Verifying/extending DO behavior |
-| `test/auth.test.ts` | Auth module unit tests | Verifying/extending auth.ts |
-| `test/coordinator.test.ts` | Coordinator unit tests (timeout, duplicate guard, abandon, no-leak logging) | Verifying/extending coordinator-cf.ts |
-| `test/secrets.test.ts` | Vault resolution unit tests | Verifying/extending secrets.ts |
-| `test/vault.test.ts` | Envelope round-trip/tamper/wrong-key + `EncryptedKvVault` fail-closed tests | Verifying/extending vault.ts |
-| `test/helpers.ts` | Workers-runtime test helpers (session stub, WS extraction) | Writing a new Workers-pool test |
-| `test/tokens.ts` | Shared test-only token constants (used by vitest.config.ts and suites) | Adding a test caller/extension identity |
-| `test/tsconfig.json` | Test typecheck project (extends root config, includes `test/**`) | Adjusting test typecheck scope |
-| `test/env.d.ts` | Ambient `cloudflare:test`/`Env` typing for test files | Adding a new Env binding used in tests |
+| `README.md` | Backend topology, contracts, security invariants, configuration, and deployment procedures | Understanding backend behavior, configuring environments, or deploying the Worker |
+| `src/index.ts` | Hono routes, OAuth delegation, agent gate, HSTS, and `/health` provenance | Adding routes, changing middleware, or debugging Worker entrypoint behavior |
+| `src/api/sessions.ts` | Shared session admission, status, command, and close service layer | Changing `/v1/sessions` behavior or command polling |
+| `src/account-directory.ts` | Users, auth epochs, dashboard sessions, devices, origin policy, direct pairing, `usk_v2` tokens, and OAuth metadata | Changing account identity, pairing, policy, tokens, or OAuth records |
+| `src/account-agent.ts` | Per-account MCP binding, device fence, generation-scoped refs, and command serialization | Changing MCP session authority, semantic bindings, or command ordering |
+| `src/tenant-coordinator.ts` | Device inventory, capacity, leases, suspension/adoption, policy acknowledgements, and orphan cleanup | Changing allocation, recovery, policy convergence, or cleanup |
+| `src/device.ts` | Authenticated device-control socket and provision/close/policy/inventory frames | Changing device frames, connection authority, or inventory handling |
+| `src/session.ts` | Session connection, browser events, command results, write replay, and attended detach incarnation | Changing command execution, result durability, or attended lifecycle |
+| `src/auth.ts` | Caller authentication, HMAC session ownership, `udt_v2` device credentials, and connect tickets | Changing credentials, session ownership, or WebSocket tickets |
+| `src/dashboard/app.ts` | Sign-in, CSRF, direct pairing, policy, browser-bound tokens, OAuth grants, and revocation | Changing dashboard actions, authentication, policy, or consent |
+| `src/dashboard/pages.ts` | Nonce-bearing dashboard, consent, privacy, and onboarding HTML | Changing dashboard rendering, content security policy, or onboarding copy |
+| `src/mcp/tools.ts` | Protocol-3 browser tools | Adding or changing MCP tools, schemas, or tool guidance |
+| `src/mcp/props.ts` | Current OAuth/token props: device, auth epoch, and contract version | Changing MCP credential claims or connection state |
+| `src/mcp/static-auth.ts` | `usk_v2` request authentication with current device/epoch validation | Changing static MCP authentication or revocation behavior |
+| `src/validation.ts` | Bounded strict input and exact-origin canonicalization | Adding request validation or changing origin handling |
+| `src/types.ts` | Worker bindings and cross-module state/outcome types | Changing bindings or shared backend contracts |
+| `wrangler.jsonc` | Durable Object/KV bindings, migrations, secrets, and version metadata | Changing Cloudflare resources, migrations, environments, or deployment metadata |
+| `worker-configuration.d.ts` | Generated runtime and binding types | Reviewing generated bindings after `wrangler types` |
+| `scripts/deploy-target.sh` | Branch-gated staging/routine-production deployment, active-version verification, and evidence | Changing automated deployment or debugging deployment evidence |
+| `scripts/deploy-production.sh` | Manual compatibility cutover from current `origin/master`, guarded secret uploads, and recovery evidence | Running or changing a compatibility cutover |
+| `production-compatibility.json` | Hash-locked contract that routine production deployment must preserve | Changing the production compatibility boundary or deployment gate |
+
+## Verification
+
+```bash
+pnpm --filter @understudy/backend typecheck
+pnpm --filter @understudy/backend test
+cd apps/backend
+pnpm exec wrangler types --check
+pnpm exec wrangler deploy --dry-run --env ""
+pnpm exec wrangler deploy --dry-run --env staging
+```
+
+Tests are grouped by source name. `dashboard-auth.test.ts` owns the complete Dynamic Client Registration (DCR) to strict Proof Key for Code Exchange (PKCE) to consent to MCP flow and grant revocation. `coordinator.test.ts` owns provisioning, policy acknowledgement, suspension, adoption, physical divergence, and orphan behavior. `mcp-tools.test.ts` owns the tool catalog, untrusted page output, ref generation, and retired-tool rejection.

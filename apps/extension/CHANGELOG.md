@@ -1,5 +1,21 @@
 # @understudy/extension
 
+## 0.2.0
+
+### Minor Changes
+
+- Add direct dashboard pairing offers, versioned origin-policy acknowledgement, complete assignment and owned-window reconciliation, suspended-session adoption, and attended idle detach fencing.
+- Remove every cloud-vault and secret-fill interface.
+- Add Stagehand-derived multi-frame AX/DOM capture, bounded semantic caches,
+  deterministic find/inspect/pagination/deltas, and live action-fingerprint
+  validation without selectors, editable values, or automatic retargeting.
+
+## 0.1.2
+
+### Patch Changes
+
+- Prepare the unlisted hosted-service beta build, panel, permissions, and store assets.
+
 ## 0.1.1
 
 ### Patch Changes

@@ -1,17 +1,22 @@
 import { describe, it, expect } from "vitest";
 import {
   A11yNodeSchema,
+  ATTENDED_PROTOCOL_CAPABILITIES,
   CommandSchema,
   CommandRequestSchema,
+  DeviceControlClientFrameSchema,
   DeviceControlServerFrameSchema,
   DialogRecordSchema,
   EventSchema,
+  PAGE_REQUEST_BODY_MAX_BYTES,
   PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
   SessionClientFrameSchema,
   SessionServerFrameSchema,
   WS_CLOSE_REPLACED,
   WS_CLOSE_SESSION_TERMINAL,
+  isCommandResultEvent,
+  isCommandType,
   isWriteCommand,
   parseCommand,
   safeParseCommand,
@@ -24,6 +29,23 @@ describe("WebSocket close codes", () => {
   it("exports the stable replacement and terminal-session codes", () => {
     expect(WS_CLOSE_REPLACED).toBe(4001);
     expect(WS_CLOSE_SESSION_TERMINAL).toBe(4003);
+  });
+});
+
+describe("command result correlation", () => {
+  it("accepts only result types produced by the corresponding command", () => {
+    expect(isCommandResultEvent("snapshot", "snapshot_result")).toBe(true);
+    expect(isCommandResultEvent("snapshot", "screenshot_result")).toBe(true);
+    expect(isCommandResultEvent("capture_elements", "elements_result")).toBe(true);
+    expect(isCommandResultEvent("find_elements", "elements_result")).toBe(true);
+    expect(isCommandResultEvent("inspect_elements", "elements_result")).toBe(true);
+    expect(isCommandResultEvent("continue_elements", "elements_result")).toBe(true);
+    expect(isCommandResultEvent("get_tabs", "tabs_result")).toBe(true);
+    expect(isCommandResultEvent("page_request", "page_request_result")).toBe(true);
+    expect(isCommandResultEvent("page_request", "action_result")).toBe(true);
+    expect(isCommandResultEvent("click", "page_request_result")).toBe(false);
+    expect(isCommandResultEvent("fill_secret", "action_result")).toBe(false);
+    expect(isCommandType("fill_secret")).toBe(false);
   });
 });
 
@@ -52,20 +74,97 @@ describe("CommandSchema", () => {
     expect(CommandSchema.parse(cmd)).toEqual(cmd);
   });
 
-  it("parses a valid fill_secret command", () => {
-    const cmd = {
-      type: "fill_secret",
-      commandId: "c1",
-      ref: "opaque-ref",
-      secretRef: "vault://x",
-      submit: true,
-    };
-    expect(parseCommand(cmd)).toEqual(cmd);
+  it("parses bounded semantic element commands", () => {
+    const commands = [
+      {
+        type: "capture_elements",
+        commandId: "capture",
+        scope: "viewport",
+        view: "interactive",
+        limit: 200,
+        changesOnly: true,
+      },
+      {
+        type: "find_elements",
+        commandId: "find",
+        query: "Pay now",
+        roles: ["button", "link"],
+        match: "contains",
+        includeHidden: false,
+        limit: 50,
+      },
+      {
+        type: "inspect_elements",
+        commandId: "inspect",
+        ref: "opaque-ref",
+        depth: 8,
+        limit: 200,
+        includeBounds: true,
+      },
+      { type: "continue_elements", commandId: "next", cursor: "opaque-cursor" },
+    ];
+    for (const command of commands) expect(parseCommand(command)).toEqual(command);
   });
 
-  it("rejects fill_secret missing secretRef", () => {
+  it("enforces semantic query, role, depth, and result limits strictly", () => {
     expect(
-      safeParseCommand({ type: "fill_secret", commandId: "c1", ref: "opaque-ref" }).success,
+      safeParseCommand({
+        type: "find_elements",
+        commandId: "find",
+        query: "😀".repeat(65),
+        roles: [],
+        match: "contains",
+        includeHidden: false,
+        limit: 20,
+      }).success,
+    ).toBe(false);
+    expect(
+      safeParseCommand({
+        type: "find_elements",
+        commandId: "find",
+        query: "Pay",
+        roles: Array.from({ length: 9 }, (_, index) => `role-${index}`),
+        match: "contains",
+        includeHidden: false,
+        limit: 20,
+      }).success,
+    ).toBe(false);
+    expect(
+      safeParseCommand({
+        type: "inspect_elements",
+        commandId: "inspect",
+        ref: "ref",
+        depth: 9,
+        limit: 80,
+        includeBounds: false,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects retired local card commands", () => {
+    const list = { type: "list_cards", commandId: "c1" };
+    const submit = {
+      type: "submit_card",
+      commandId: "c2",
+      cardAlias: "travel-card",
+      numberRef: "number-ref",
+      expiry: { kind: "combined", ref: "expiry-ref" },
+      cvvRef: "cvv-ref",
+      submitRef: "submit-ref",
+    };
+
+    expect(CommandSchema.safeParse(list).success).toBe(false);
+    expect(CommandSchema.safeParse(submit).success).toBe(false);
+  });
+
+  it("rejects fill_secret", () => {
+    expect(
+      safeParseCommand({
+        type: "fill_secret",
+        commandId: "c1",
+        ref: "opaque-ref",
+        secretRef: "vault://x",
+      }).success,
     ).toBe(false);
   });
 
@@ -84,7 +183,7 @@ describe("CommandSchema", () => {
     ).toBe(false);
   });
 
-  it("enforces bounded IDs, refs, text, keys, URLs, and secret references", () => {
+  it("enforces bounded IDs, refs, text, keys, and URLs", () => {
     expect(safeParseCommand({ type: "get_tabs", commandId: "x".repeat(129) }).success).toBe(false);
     expect(
       safeParseCommand({ type: "click", commandId: "c", ref: "r".repeat(257) }).success,
@@ -105,14 +204,6 @@ describe("CommandSchema", () => {
         type: "navigate",
         commandId: "c",
         url: `https://example.com/${"x".repeat(8 * 1024)}`,
-      }).success,
-    ).toBe(false);
-    expect(
-      safeParseCommand({
-        type: "fill_secret",
-        commandId: "c",
-        ref: "r",
-        secretRef: "s".repeat(513),
       }).success,
     ).toBe(false);
   });
@@ -171,16 +262,6 @@ describe("isWriteCommand", () => {
     expect(isWriteCommand(snap)).toBe(false);
   });
 
-  it("classifies fill_secret as a write", () => {
-    const fillSecret: Command = {
-      type: "fill_secret",
-      commandId: "c1",
-      ref: "opaque-ref",
-      secretRef: "vault://x",
-    };
-    expect(isWriteCommand(fillSecret)).toBe(true);
-  });
-
   it("classifies resolve_ref as a read - the dry-run probe must run freely", () => {
     const probe: Command = { type: "resolve_ref", commandId: "c1", ref: "opaque-ref" };
     expect(isWriteCommand(probe)).toBe(false);
@@ -196,30 +277,92 @@ describe("isWriteCommand", () => {
     expect(isWriteCommand(switchTab)).toBe(true);
   });
 
-  it("agrees with the exported WRITE_COMMAND_TYPES tuple for every command type", () => {
-    // #given every command type in the union, as a representative command
+  it("agrees with WRITE_COMMAND_TYPES for fixed command types and a page request write", () => {
+    // #given representative commands
     const representatives: Command[] = [
       { type: "snapshot", commandId: "c", mode: "a11y" },
       { type: "navigate", commandId: "c", url: "https://example.com/" },
       { type: "click", commandId: "c", ref: "r" },
       { type: "type", commandId: "c", ref: "r", text: "t" },
-      { type: "fill_secret", commandId: "c", ref: "r", secretRef: "vault://x" },
       { type: "key", commandId: "c", keys: "Enter" },
       { type: "scroll", commandId: "c", dy: 10 },
       { type: "wait", commandId: "c", for: "load" },
       { type: "resolve_ref", commandId: "c", ref: "r" },
       { type: "get_tabs", commandId: "c" },
       { type: "switch_tab", commandId: "c", tabId: 1 },
+      { type: "page_request", commandId: "c", origin: "https://shop.example", path: "/orders", method: "POST" },
     ];
 
-    // #then the predicate and the tuple classify identically - the tuple is
-    // the published source of truth downstream layers build on
+    // #then
     for (const cmd of representatives) {
       expect(isWriteCommand(cmd)).toBe(
         (WRITE_COMMAND_TYPES as readonly string[]).includes(cmd.type),
       );
     }
     expect(new Set(WRITE_COMMAND_TYPES).size).toBe(WRITE_COMMAND_TYPES.length);
+  });
+});
+
+describe("page_request protocol", () => {
+  const command = { type: "page_request", commandId: "request", path: "/orders" } as const;
+  const fence = { attemptId: "attempt", deadlineAt: "2030-01-01T00:00:00.000Z" };
+
+  it.each([undefined, "GET"] as const)("treats method %s as a read and rejects it in a write grant", (method) => {
+    // #given
+    const read = parseCommand({ ...command, ...(method === undefined ? {} : { method }) });
+
+    // #then
+    expect(isWriteCommand(read)).toBe(false);
+    expect(SessionServerFrameSchema.safeParse({ type: "command", ...fence, command: read }).success).toBe(true);
+    expect(SessionServerFrameSchema.safeParse({ type: "write_grant", ...fence, command: read }).success).toBe(false);
+  });
+
+  it("requires a write grant for a page_request that changes state", () => {
+    // #given
+    const write = { ...command, origin: "https://shop.example", method: "POST", body: { operation: "example" } };
+
+    // #then
+    expect(SessionServerFrameSchema.safeParse({ type: "command", ...fence, command: write }).success).toBe(false);
+    const grant = { type: "write_grant", ...fence, command: write };
+    expect(SessionServerFrameSchema.parse(grant)).toEqual(grant);
+    expect(SessionServerFrameSchema.safeParse({
+      type: "write_prepare", ...fence, commandId: command.commandId,
+      commandType: "page_request", requestFingerprint: "a".repeat(64),
+    }).success).toBe(true);
+  });
+
+  it.each([
+    ["a body with the default method", { body: { operation: "example" } }],
+    ["a caller-supplied header", { method: "GET", headers: { authorization: "synthetic" } }],
+    ["a code field", { method: "POST", origin: "https://shop.example", code: "synthetic" }],
+    ["an oversized JSON body", { method: "POST", origin: "https://shop.example", body: "é".repeat(PAGE_REQUEST_BODY_MAX_BYTES / 2) }],
+    ["a write with no origin", { method: "POST" }],
+    ["a write with an origin that includes a path", { method: "POST", origin: "https://shop.example/checkout" }],
+    ["a query method override", { method: "POST", origin: "https://shop.example", query: { _method: "DELETE" } }],
+    ["a body method override", { method: "POST", origin: "https://shop.example", body: { _method: "DELETE" } }],
+  ] as const)("rejects %s", (_label, fields) => {
+    expect(CommandSchema.safeParse({ ...command, ...fields }).success).toBe(false);
+  });
+
+  it("refuses a write rule outside its provisioned lease origins", () => {
+    // #given
+    const provision = {
+      type: "provision",
+      sessionId: "session",
+      leaseId: "lease",
+      browserEpoch: "browser",
+      leaseEpoch: 1,
+      policyVersion: 1,
+      sessionTicket: "synthetic",
+      allowedOrigins: ["https://shop.example"],
+    };
+    const rule = { origin: "https://shop.example", path: "/orders", method: "POST", query: { scope: "local" } };
+
+    // #then
+    expect(DeviceControlServerFrameSchema.safeParse({ ...provision, pageRequestWrites: [rule] }).success).toBe(true);
+    expect(DeviceControlServerFrameSchema.safeParse({
+      ...provision, pageRequestWrites: [{ ...rule, origin: "https://other.example" }],
+    }).success).toBe(false);
   });
 });
 
@@ -258,6 +401,88 @@ describe("EventSchema", () => {
     expect(EventSchema.parse(ev)).toEqual(ev);
   });
 
+  it("round-trips fixed protocol-3 action metadata", () => {
+    const event = {
+      type: "action_result",
+      commandId: "c1",
+      ok: false,
+      reason: "target_changed",
+      generation: 7,
+      refsStale: true,
+      refreshRecommended: true,
+    };
+    expect(EventSchema.parse(event)).toEqual(event);
+  });
+
+  it("round-trips a strict bounded semantic result", () => {
+    const event = {
+      type: "elements_result",
+      commandId: "capture",
+      operation: "snapshot",
+      status: "ok",
+      tabId: 7,
+      url: "https://example.com/",
+      snapshot: {
+        id: "snapshot-1",
+        generation: 3,
+        capturedAt: "2026-08-03T00:00:00.000Z",
+        scope: "viewport",
+        view: "interactive",
+        coverage: "complete",
+      },
+      elements: [
+        {
+          ref: "opaque-ref",
+          role: "button",
+          category: "interactive",
+          name: "Pay",
+          depth: 1,
+          visibility: "viewport",
+          actions: ["click", "key", "inspect"],
+          states: { disabled: false, pressed: "mixed" },
+        },
+      ],
+      page: { returned: 1, available: 1, hasMore: false },
+      delta: { requested: true, applied: false, added: 0, changed: 0, removed: 0 },
+    };
+    expect(EventSchema.parse(event)).toEqual(event);
+  });
+
+  it("rejects semantic results with mismatched pagination or unbounded output", () => {
+    const base = {
+      type: "elements_result",
+      commandId: "capture",
+      operation: "snapshot",
+      status: "ok",
+      tabId: 7,
+      url: "https://example.com/",
+      snapshot: {
+        id: "snapshot-1",
+        generation: 3,
+        capturedAt: "2026-08-03T00:00:00.000Z",
+        scope: "document",
+        view: "all",
+        coverage: "partial",
+      },
+      elements: [],
+      page: { returned: 1, available: 1, hasMore: false },
+    };
+    expect(EventSchema.safeParse(base).success).toBe(false);
+    expect(
+      EventSchema.safeParse({
+        ...base,
+        elements: Array.from({ length: 201 }, () => ({
+          role: "button",
+          category: "interactive",
+          depth: 0,
+          visibility: "viewport",
+          actions: ["inspect"],
+        })),
+        page: { returned: 201, available: 201, hasMore: false },
+      }).success,
+    ).toBe(false);
+  });
+
   it("round-trips an action_result with simulated:true", () => {
     const ev = { type: "action_result", commandId: "c1", ok: true, simulated: true };
     expect(EventSchema.parse(ev)).toEqual(ev);
@@ -285,19 +510,51 @@ describe("EventSchema", () => {
     expect(safeParseEvent({ type: "tabs_result", commandId: "c1" }).success).toBe(false);
   });
 
-  it("requires a protocol-v2 hello to expose exactly one owned tab", () => {
+  it("requires a protocol-v3 hello to expose exactly one owned tab", () => {
     const hello = {
       type: "hello",
       protocolVersion: PROTOCOL_VERSION,
       capabilities: [...PROTOCOL_CAPABILITIES],
       browser: "Chrome/125",
       extVersion: "0.1.0",
+      attachmentId: "attachment-1",
       tabs: [
         { tabId: 1, url: "about:blank", title: "", active: false },
         { tabId: 2, url: "about:blank", title: "", active: false },
       ],
     };
     expect(EventSchema.safeParse(hello).success).toBe(false);
+  });
+
+  it("represents an idle attended protocol-v3 connection without a tab", () => {
+    const hello = {
+      type: "hello",
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: [...ATTENDED_PROTOCOL_CAPABILITIES],
+      browser: "Chrome/125",
+      extVersion: "0.2.0",
+      attachmentId: null,
+      tabs: [],
+    };
+    expect(EventSchema.parse(hello)).toEqual(hello);
+  });
+
+  it("allows a provisional owned-window record without tab metadata", () => {
+    const frame = {
+      type: "heartbeat",
+      deviceId: "00000000-0000-4000-8000-000000000001",
+      browserEpoch: "browser-epoch-1",
+      assignments: [],
+      ownedWindows: [{
+        sessionId: "session-1",
+        leaseId: "lease-1",
+        leaseEpoch: 1,
+        browserEpoch: "browser-epoch-1",
+        tabId: null,
+        windowId: 3,
+      }],
+    };
+    expect(DeviceControlClientFrameSchema.parse(frame)).toEqual(frame);
   });
 
   it("keeps a bounded multi-tab protocol-1 hello parseable during rollout", () => {

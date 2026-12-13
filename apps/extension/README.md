@@ -1,120 +1,107 @@
 <!-- Content type: Reference -->
 
-# Host Understudy sessions in Chromium
+# Host Understudy sessions in Chrome
 
-The Manifest V3 extension supports attended control of one selected tab and unattended control of at most two extension-owned tabs. Unattended hosting requires a tenant-dedicated Chrome profile because tabs share profile cookies and browser storage.
+The Manifest V3 extension controls one attended user tab or at most two extension-owned unattended windows. Unattended profiles are tenant-dedicated because sessions share cookies, browser storage, installed extensions, and the extension update authority.
 
-## Understand the runtime
-
-The background service worker separates profile and session responsibilities:
+## Runtime modules
 
 | Module | Responsibility |
 |---|---|
-| `core/profile-client.ts` | Enrollment, browser epoch, device ticket, and control socket |
-| `core/session-manager.ts` | Runtime maps by session, lease, and tab |
-| `core/session-runtime.ts` | One tab, CDP session, command queue, session socket, journal, and dialog outbox |
-| `core/write-journal.ts` | Awaited `prepared`, `started`, `completed_unacked`, and `unknown` states |
-| `core/dialog-outbox.ts` | Browser-epoch-scoped dialog acknowledgement and replay |
-| `driver/cdp.ts` | CDP execution, aggregate deadlines, top-level origin interception, and popup containment |
-| `entrypoints/background.ts` | Profile host plus compatible attended session |
-| `entrypoints/sidepanel/` | Enrollment, capacity, emergency stop, and attended controls |
+| `core/profile-client.ts` | Pairing credential, browser epoch, control tickets, policy acknowledgement, and reconciliation |
+| `core/session-manager.ts` | Assignment maps, owned-window registry, closure outbox, and exact orphan cleanup |
+| `core/session-runtime.ts` | One controlled tab, CDP session, command queue, journal, and dialog outbox |
+| `driver/cdp.ts` | CDP queue, deadlines, frame sessions, actions, ref validation, and navigation containment |
+| `driver/semantic/` | Multi-frame hybrid capture, safe normalization, bounded immutable cache, projections, search, inspect, pagination, and deltas |
+| `entrypoints/sidepanel/` | Pairing and hosting status |
 
-Each unattended lease creates a new `about:blank` tab in an unfocused automation window. The extension never adopts an existing tab for unattended work.
+Each unattended lease creates a new unfocused `about:blank` window. The extension never adopts an existing tab for unattended work.
 
-## Build the production extension
+## Semantic element boundary
 
-Run:
+The extension captures one DOM snapshot per distinct debugger session and one
+AX tree per frame, then stitches same-process frames and OOPIFs in parent-first
+order. DOM capture is used only for backend node identity, tag/type and safe
+form hints, frame ownership, clickability, bounds, and scroll offsets. Raw
+attributes and live input values are discarded during conversion and are
+never cached, logged, persisted, or returned.
+
+The normalized cache is memory-only and capped at 20,000 nodes and 8 MiB of
+page-derived strings. Each result is capped at 200 descriptors and 32 KiB.
+Capture traversals are iterative; an AX surface above the fixed 40,000-node
+work ceiling fails with `page_too_large` before normalization. Nodes within
+that ceiling all reach semantic priority selection, so a late focused or urgent
+node is not discarded by an input-order prefix limit.
+Structural noise and duplicate static text are pruned; editable values, HTML,
+selectors, XPath, IDs, classes, test IDs, scripts, and arbitrary attributes are
+excluded. A failed child-frame capture becomes a bounded partial-coverage
+placeholder rather than disappearing.
+
+Refs are generation-fenced records containing frame/session ownership, allowed
+actions, and an action-specific semantic fingerprint. Before any ref action,
+the extension re-reads one partial AX node and allowlisted DOM metadata. A
+changed, hidden, disabled, readonly, detached, or wrong-frame target returns a
+fixed failure. Generation and frame ownership are checked after live reads,
+and focus/pointer preparation is revalidated before dispatch. The extension
+never retargets or self-heals a failed write.
+
+## Build and test
 
 ```bash
 pnpm --filter @understudy/protocol build
 pnpm --filter @understudy/extension typecheck
 pnpm --filter @understudy/extension test
-pnpm --filter @understudy/extension build
+pnpm --filter @understudy/extension test:e2e
+pnpm --filter @understudy/extension build:staging
+pnpm --filter @understudy/extension verify:staging-build
+pnpm --filter @understudy/extension build:store
+pnpm --filter @understudy/extension zip:store
 ```
 
-Load `apps/extension/.output/chrome-mv3/` through `chrome://extensions`. Use the production build for real-browser tests. WXT development mode creates a disposable profile and does not prove behavior against the operator’s login state.
+`test:e2e` validates the store manifest and launches local Chrome with the internal E2E build. It verifies bounded
+semantic capture on a 10,000-element document, offscreen find, inspect,
+pagination, same-process and OOPIF frames, shadow DOM, structured deltas, and
+stale refs. It also verifies that worker eviction expires refs and cursors.
 
-The manifest requires Chrome 125 or newer and requests debugger, tabs, active tab, storage, alarms, side panel, and host permissions.
+Load `.output/chrome-mv3/` for internal testing, `.output/chrome-mv3-staging/` for hosted staging, or `.output/chrome-mv3-store/` for store acceptance. The staging build has the stable extension ID `ebpcldlibljfjhcfknagjcdmhggeknfc` and connects only to `https://staging.understudy.proofof.tech`. The store build omits a pinned key and connects to Understudy at `https://understudy.proofof.tech` and Smart Compliance Platform (SCP) at `https://browser.nomixhq.com`.
 
-## Enroll a dedicated profile
+`store-release.json` records the manually submitted or published Chrome Web Store artifact for ID `lbmbdjjaodgipnleaggclnobbijpadee`. Production deployment requires `status: "published"` and normalized build contents equal to that record. ZIP timestamps and compression do not affect this gate.
 
-Open the side panel and enter:
+## Pair a browser
 
-- HTTPS service origin
-- Device UUID
-- Raw device credential
-- One exact allowed origin per line
-- **Enable unattended hosting**
+For Understudy, sign in at `https://understudy.proofof.tech/dashboard` and select **Pair this browser**. The CSRF-protected POST creates a single-use offer. The dashboard sends it directly to the installed extension with `chrome.runtime.sendMessage` and keeps it out of the URL.
 
-The credential field is write-only and must be supplied on every save. Panel state and logs never read it back.
+For SCP, create an offer in the SCP console and open its pairing link in the Chrome profile you want to enroll. SCP's API creates the offer. The gateway serves `https://browser.nomixhq.com/dashboard/pair`, which removes the offer fragment from the current history entry with `history.replaceState` on load before sending the offer to the extension. The fragment stays out of the HTTP request. Chrome may briefly record it in history before the page runs. The offer expires after 10 minutes and is single-use.
 
-The local origin policy is the maximum this profile will host. Each session request must be a subset.
+The extension accepts the exact `/dashboard/pair` page at any service origin compiled into the build. It ignores a fragment and refuses sender URLs with a query string. It requires the two-field message schema and a 43-character base64url offer. The sender page determines where the extension claims the offer, and the extension saves that origin with the profile for future connections.
 
-## Understand storage
+Re-pairing with the same service rotates the existing device credential without releasing its assignments. Pairing with a different service creates a device there while the extension releases any old assignments. A locally detected revocation omits its dead credential. If a browser was revoked while offline and still submits that credential, pairing returns a fresh device identity and the extension durably fences and discards stale local ownership before activating it, including across service-worker restarts. A different Chrome profile creates a separate browser.
 
-`chrome.storage.local` contains:
+An empty default origin policy is valid, but the device cannot accept a session until configured.
 
-- Service origin
-- Enabled state
-- Device ID
-- Raw device credential
-- Local origin policy
-- A staged replacement profile while old lease cleanup is incomplete
-- A credential-revocation marker that suppresses reconnects
+## General origin policy
 
-The extension restricts local-storage access to trusted extension contexts.
+The dashboard owns the authoritative per-device policy. Removed origins immediately fence affected leases. Added origins are unusable until the extension persists and acknowledges the new version. The extension rejects a provision frame with a mismatched version or origins wider than its current policy.
 
-`chrome.storage.session` contains browser epoch, versioned lease assignments, cleanup intent, queued closure fences, tab IDs, ref generations, write journal entries, and dialog outbox records. A closure fence remains queued until the backend returns an exact `closed_ack`. The extension resends queued closures after reconnects. It never contains command bodies, typed text, secret plaintext, secret references, screenshots, accessibility trees, or prior URLs.
+Origins match exactly. `https://example.com` does not include `https://www.example.com`.
 
-Browser restart clears execution authority. The extension creates fresh blank tabs for live recovering leases and never restores old URLs.
+## Owned windows and recovery
 
-Changing the service origin, device ID, credential, or origin policy fences hosting immediately. The extension disables the old profile, closes its owned tabs, queues closure frames through the old control identity, then promotes the staged profile. If the old service is unavailable, the replacement stays inactive until cleanup can finish.
+Immediately after `chrome.windows.create`, the extension persists the new window ID, tab ID, browser epoch, session ID, lease ID, and lease epoch before installing a runtime. It writes both a fast `storage.session` checkpoint and a content-free `storage.local` recovery mirror so ownership survives a full Chrome restart. On worker wake it reconciles:
 
-## Control tabs safely
+- Stored owned windows
+- Managed assignments
+- The closure outbox
+- Server assignment and orphan inventory
 
-One runtime can see only its own tab. `hello`, `get_tabs`, and `switch_tab` never report or activate another profile tab.
+Only a registered exact orphan can be closed. Ordinary restored tabs are never inferred to be owned.
 
-Top-level navigations must remain within `allowedOrigins`. Explicit navigate commands are checked before dispatch. CDP Fetch interception also blocks redirects and JavaScript navigation. Cross-origin subresources and iframes remain allowed; the origin policy is not an egress firewall.
+After a full Chrome restart, exact closure records from the old browser epoch are delivered and acknowledged before the new epoch sends `device_hello`. A transient Chrome close failure keeps the connection in cleanup-only mode until physical removal succeeds. Pending closure records also take priority over reconnect hello and heartbeat inventory, so the backend cannot recover or reprovision a window that the extension has already closed locally.
 
-Popup targets related to a controlled tab are paused and closed before execution. `tabs.onCreated` adds a second ownership check.
+Same-epoch inventory can recover a suspended lease. A browser restart creates a new epoch; accepted adoption carries a bumped lease fence and always starts in a fresh blank window. Old URLs, refs, and tasks are not restored.
 
-## Recover command state
+## Attended detach
 
-Writes use protocol 2:
+Each attended attachment has a UUID incarnation. Deliberate or debugger-driven detach sends that UUID and tab ID. The backend ignores stale frames, clears browser-derived artifacts for the current attachment, and reports `idle`. Socket loss reports `detached`. Detaching never closes the user’s tab.
 
-```text
-persist prepared
-  -> write_ready
-  -> persist started
-  -> execute once
-  -> persist completed_unacked
-  -> replay until result_ack
-```
-
-A storage failure before `started` prevents the browser action. A same-epoch service-worker restart:
-
-- Cancels an ungranted preparation unless the backend still recognizes it
-- Marks a started write without a durable result unknown
-- Replays a completed unacknowledged result
-
-A browser epoch change blocks writes for recovering sessions. Delete the old session and create a new session to resume writes.
-
-## Deliver dialogs
-
-The extension persists each dialog before answering it. It accepts alerts and before-unload dialogs, dismisses confirms and prompts, then replays the record until `dialog_ack`.
-
-The outbox holds at most 256 records and 256 KiB. Overflow still answers the browser dialog and reports content-free health.
-
-## Stop automation
-
-**Stop all** invalidates the control socket, fences every session runtime, and stops every session socket before profile or assignment persistence. Profile disable, replacement, credential revocation, and terminal control failures use the same ordering. A rejected storage write therefore leaves every in-memory runtime non-accepting.
-
-Tab removal remains sequential and confirmation-based after the synchronous fence. The extension closes only tabs proven to belong to current leases and does not close unrelated tabs. If Chrome reports a failed removal and the tab still exists, the extension retains lease ownership and its heartbeat fence. The 30-second backstop alarm retries cleanup. Release cleanup queues a `closed` frame only after confirmed removal, while recovery cleanup omits the lease so the backend can provision a fresh blank tab.
-
-Cleanup-only control connections send device hello, heartbeat, and queued closure frames through the retired profile. They reject provision and session-ticket frames. They stop only after release cleanup finishes and the backend acknowledges every queued closure. A staged profile remains inactive until both conditions hold.
-
-Credential revocation persists a terminal local marker, discards backend-terminal lease ownership, and suppresses control-ticket reconnects across service-worker restarts.
-
-Attended **Detach tab** detaches CDP but never closes the selected user tab.
-
-Follow [`RUNBOOK.md`](RUNBOOK.md) for the real-Chromium acceptance and recovery procedure.
+Follow [`RUNBOOK.md`](RUNBOOK.md) for real-Chrome release acceptance.

@@ -3,16 +3,11 @@
  * service (Topology 1: understudy is a model-free substrate; the Mastra
  * agent, approvals, RBAC, and audit live in the CONSUMER importing this).
  *
- * Three connectors, one governance class each:
+ * Two connectors, one governance class each:
  *   observe          - read (snapshot / get_tabs / wait). No approval.
- *   act              - write (click / type / navigate / key / scroll /
- *                      switch_tab). Fails closed unless the request carries a
+ *   act              - write. Fails closed unless the request carries a
  *                      flowsafe-minted grant in
  *                      requestContext['breakwater.approvedConnectors'].
- *   fill_credential  - vaulted write. The model passes an opaque secretRef;
- *                      the understudy SERVICE resolves + types the plaintext,
- *                      which never enters this Worker, the model context, the
- *                      audit detail, or the flowsafe snapshot.
  *
  * Every execute() reaches understudy only through breakwater's egress-guarded
  * runtime.fetch, pinned (redirect hops included) to the UNDERSTUDY_URL
@@ -34,6 +29,7 @@ import {
 } from "@proofoftech/breakwater/connector-sdk";
 import {
   A11yNodeSchema,
+  ActionFailureReasonSchema,
   type Command,
   CommandStatusResponseSchema,
   type DialogRecord,
@@ -41,6 +37,7 @@ import {
   type Event,
   parseCommand,
   parseEvent,
+  PageRequestInputSchema,
   PendingCommandResponseSchema,
   type PendingCommandResponse,
   type CommandStatusResponse,
@@ -100,20 +97,17 @@ function understudyHost(env: BrowserConnectorEnv): string {
 
 export const BROWSER_OBSERVE_CONNECTOR = "browser.observe";
 export const BROWSER_ACT_CONNECTOR = "browser.act";
-export const BROWSER_FILL_CREDENTIAL_CONNECTOR = "browser.fill_credential";
 
 /** The write connectors an approval gate mints grants for (reads need none). */
 export const BROWSER_WRITE_CONNECTOR_IDS = [
   BROWSER_ACT_CONNECTOR,
-  BROWSER_FILL_CREDENTIAL_CONNECTOR,
 ] as const;
 
 // -- I/O schemas ---------------------------------------------------------------
 // Command shapes mirror @understudy/protocol MINUS commandId (assigned per
 // call below). The protocol's resolve_ref is deliberately absent: it is an
 // internal service<->extension probe - consumers express dry-run intent via
-// the service API's dryRun flag, which the act/fill_credential dryRunExecute
-// paths set.
+// the service API's dryRun flag, which the action dryRunExecute path sets.
 
 const ConnectorIdSchema = z.string().min(1).max(128);
 const ConnectorRefSchema = z.string().min(1).max(256);
@@ -164,22 +158,11 @@ export const observeOutput = z.object({
   dialogs: z.array(DialogRecordSchema).optional(),
   /** Wait outcome, or `false` when the driver rejects a snapshot. */
   ok: z.boolean().optional(),
+  reason: ActionFailureReasonSchema.optional(),
   error: z.string().optional(),
 }).strict();
 export type ObserveOutput = z.infer<typeof observeOutput>;
 
-// Write actions deliberately EXCLUDE secret entry: non-secret type.text (a
-// search query, a name) is fine and auditable; secrets go through
-// fill_credential's opaque secretRef. A breakwater piiSecrets policy at the
-// agent boundary can additionally reject high-entropy strings leaking into
-// type.text.
-//
-// This union is exactly the protocol's write class minus fill_secret (which
-// fill_credential carries): click/type/navigate/key/scroll/switch_tab. Since
-// the protocol reclassified scroll/switch_tab as writes (they are user-visible
-// side effects), there is no longer any divergence to reconcile - the
-// relationship is pinned at compile time AND runtime in index.test.ts, so a
-// protocol classification change breaks the build instead of drifting.
 export const actInput = z.object({
   sessionId: ConnectorIdSchema,
   action: z.discriminatedUnion("type", [
@@ -206,6 +189,7 @@ export const actInput = z.object({
       dy: z.number().finite(),
     }).strict(),
     z.object({ type: z.literal("switch_tab"), tabId: ConnectorTabIdSchema }).strict(),
+    PageRequestInputSchema,
   ]),
 }).strict();
 export type ActInput = z.infer<typeof actInput>;
@@ -214,26 +198,15 @@ export const actOutput = z.object({
   ok: z.boolean(),
   url: z.string().optional(),
   error: z.string().optional(),
+  reason: ActionFailureReasonSchema.optional(),
   simulated: z.boolean().optional(),
+  pageResponse: z.object({
+    status: z.number(),
+    bodyUnavailable: z.literal(true),
+    commandId: ConnectorIdSchema.optional(),
+  }).strict().optional(),
 }).strict();
 export type ActOutput = z.infer<typeof actOutput>;
-
-export const fillCredentialInput = z.object({
-  sessionId: ConnectorIdSchema,
-  ref: ConnectorRefSchema,
-  /** Opaque vault handle (e.g. "vault://tenant/portal/password") - NEVER the plaintext. */
-  secretRef: z.string().min(1).max(512),
-  submit: z.boolean().optional(),
-}).strict();
-export type FillCredentialInput = z.infer<typeof fillCredentialInput>;
-
-export const fillCredentialOutput = z.object({
-  ok: z.boolean(),
-  filled: z.boolean(),
-  error: z.string().optional(),
-  simulated: z.boolean().optional(),
-}).strict();
-export type FillCredentialOutput = z.infer<typeof fillCredentialOutput>;
 
 // -- Service bridge ------------------------------------------------------------
 
@@ -401,7 +374,7 @@ async function getSessionStatus(
 // the retry re-runs execute() - under a random id the service could not
 // recognize the retry, and the write would run twice. Under the derived id
 // the service replays the recorded Event instead (its completedWrites
-// cache). Protocol 2 supplies at-most-once execution plus explicit pending
+// cache). Protocol 3 supplies at-most-once execution plus explicit pending
 // and unknown outcomes when an external result cannot be proven.
 function toCommand(fields: object, commandId?: string): Command {
   return parseCommand({ ...fields, commandId: commandId ?? crypto.randomUUID() });
@@ -458,7 +431,7 @@ export function createBrowserConnectors(
   const observe = createConnector({
     id: BROWSER_OBSERVE_CONNECTOR,
     description:
-      "Observe the browser session: a11y-tree/DOM/screenshot snapshot of the page (target elements by the returned refs), list open tabs, read recent page dialogs the browser auto-handled, or wait for load/idle/ms. Read-only.",
+      "Observe the browser session: snapshot the page, list open tabs, read recent dialogs, or wait. Read-only.",
     inputSchema: observeInput,
     outputSchema: observeOutput,
     permissions: { sideEffect: "read", egress },
@@ -483,7 +456,7 @@ export function createBrowserConnectors(
             };
           }
           if (ev.type === "action_result" && !ev.ok) {
-            return { ok: false, error: ev.error };
+            return { ok: false, error: ev.error, ...(ev.reason === undefined ? {} : { reason: ev.reason }) };
           }
           break;
         case "get_tabs":
@@ -502,7 +475,8 @@ export function createBrowserConnectors(
   const act = createConnector({
     id: BROWSER_ACT_CONNECTOR,
     description:
-      "Perform a state-changing browser action (click/type/navigate/key/scroll/switch_tab) in the session. Requires approval. Do NOT put secrets in type.text - use fill_credential.",
+      "Perform a state-changing browser action or an approved same-origin page request. Requires approval. " +
+      "NEVER put passwords, API keys, card numbers, card security codes, or other credentials in any command input.",
     inputSchema: actInput,
     outputSchema: actOutput,
     permissions: {
@@ -516,7 +490,20 @@ export function createBrowserConnectors(
     execute: async (input, ctx, runtime): Promise<ActOutput> => {
       const command = toCommand(input.action, await idempotencyCommandId(ctx));
       const ev = await callUnderstudy(runtime, env, input.sessionId, command);
-      if (ev.type === "action_result") return { ok: ev.ok, url: ev.url, error: ev.error };
+      if (ev.type === "action_result") {
+        return { ok: ev.ok, url: ev.url, error: ev.error, ...(ev.reason === undefined ? {} : { reason: ev.reason }) };
+      }
+      if (command.type === "page_request" && ev.type === "page_request_result") {
+        // The idempotency store persists connector output.
+        return {
+          ok: ev.status >= 200 && ev.status < 300,
+          pageResponse: {
+            status: ev.status,
+            bodyUnavailable: true,
+            ...(command.method === undefined || command.method === "GET" ? { commandId: command.commandId } : {}),
+          },
+        };
+      }
       throw new Error(`act: unexpected event '${ev.type}'`);
     },
     // Simulation: the service checks the ref still resolves (via its internal
@@ -530,62 +517,20 @@ export function createBrowserConnectors(
         dryRun: true,
       });
       if (ev.type === "action_result") {
-        return { ok: ev.ok, url: ev.url, error: ev.error, simulated: true };
+        return {
+          ok: ev.ok,
+          url: ev.url,
+          error: ev.error,
+          simulated: true,
+          ...(ev.reason === undefined ? {} : { reason: ev.reason }),
+        };
       }
       throw new Error(`act(dryRun): unexpected event '${ev.type}'`);
     },
     policies,
   });
 
-  // Write: fill a field with a vaulted credential. The model passes an opaque
-  // secretRef; the SERVICE resolves + types the plaintext. The secret never
-  // touches this Worker, the model, or the audit log (D-SEC).
-  const fillCredential = createConnector({
-    id: BROWSER_FILL_CREDENTIAL_CONNECTOR,
-    description:
-      "Fill a field with a vaulted secret referenced by secretRef (never the plaintext). Use for passwords/OTP logins into portals. Requires approval.",
-    inputSchema: fillCredentialInput,
-    outputSchema: fillCredentialOutput,
-    permissions: {
-      sideEffect: "write",
-      egress,
-      idempotencyKey: true,
-      requiresApproval: true,
-      dryRun: true,
-      rateLimit: "30/min",
-    },
-    execute: async (input, ctx, runtime): Promise<FillCredentialOutput> => {
-      const command = toCommand(
-        {
-          type: "fill_secret",
-          ref: input.ref,
-          secretRef: input.secretRef, // opaque handle; resolved service-side
-          ...(input.submit !== undefined ? { submit: input.submit } : {}),
-        },
-        await idempotencyCommandId(ctx),
-      );
-      const ev = await callUnderstudy(runtime, env, input.sessionId, command);
-      if (ev.type === "action_result") return { ok: ev.ok, filled: ev.ok, error: ev.error };
-      throw new Error(`fillCredential: unexpected event '${ev.type}'`);
-    },
-    // Dry-run confirms the field's ref resolves WITHOUT resolving the secret
-    // or typing anything (the service never touches the vault on a dry run).
-    dryRunExecute: async (input, _ctx, runtime): Promise<FillCredentialOutput> => {
-      const command = toCommand({
-        type: "fill_secret",
-        ref: input.ref,
-        secretRef: input.secretRef,
-      });
-      const ev = await callUnderstudy(runtime, env, input.sessionId, command, { dryRun: true });
-      if (ev.type === "action_result") {
-        return { ok: ev.ok, filled: false, error: ev.error, simulated: true };
-      }
-      throw new Error(`fillCredential(dryRun): unexpected event '${ev.type}'`);
-    },
-    policies,
-  });
-
-  return { observe, act, fillCredential };
+  return { observe, act };
 }
 
 // -- Caller-side helpers (mirror metamind's intake/connectors.ts) ----------------
