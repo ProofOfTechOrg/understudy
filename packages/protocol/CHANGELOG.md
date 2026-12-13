@@ -1,5 +1,24 @@
 # @understudy/protocol
 
+## 0.9.0
+
+### Minor Changes
+
+- c5ddaf3: Add the `page-request-v1` capability for declarative same-origin JSON requests
+  in unattended sessions. GET uses the read path. An explicitly permitted write
+  uses prepare and grant. Durable command and connector records retain the HTTP
+  status and omit the response body.
+
+  Report `payment_refused` for blocked payment input and `security_check` when the
+  browser encounters a CAPTCHA or verification-code prompt.
+
+- 72b482d: Release protocol 3, remove the cloud-secret command and credential connector,
+  and add the `semantic-elements-v1` capability.
+
+  Add bounded semantic capture, deterministic find, inspect, continuation,
+  same-document deltas, fixed action failures, device-policy, physical-window
+  inventory, suspended-session adoption, and attended-idle.
+
 ## 0.8.0
 
 ### Minor Changes
