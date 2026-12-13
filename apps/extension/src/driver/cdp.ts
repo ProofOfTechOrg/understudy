@@ -89,6 +89,12 @@ interface ElementCursor {
   expiresAt: number;
 }
 
+interface PreparedClick {
+  viewport: Protocol.Page.VisualViewport;
+  viewportPoint: { x: number; y: number };
+  documentPoint: { x: number; y: number };
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -933,7 +939,7 @@ export class CdpSession {
   private async prepareClick(
     backendNodeId: number,
     debuggerSessionId?: string,
-  ): Promise<{ x: number; y: number }> {
+  ): Promise<PreparedClick> {
     await this.optional(
       this.sendInSession(
         "DOM.scrollIntoViewIfNeeded",
@@ -947,14 +953,24 @@ export class CdpSession {
       debuggerSessionId,
     );
     const center = quadCenter(model.content);
-    const x = Math.round(center.x);
-    const y = Math.round(center.y);
+    const { cssVisualViewport: viewport } = await this.sendInSession<Protocol.Page.GetLayoutMetricsResponse>(
+      "Page.getLayoutMetrics", undefined, debuggerSessionId,
+    );
+    // CDP hit-tests integer document coordinates but dispatches input relative to the viewport.
+    const documentPoint = {
+      x: Math.round(center.x + viewport.pageX),
+      y: Math.round(center.y + viewport.pageY),
+    };
+    const viewportPoint = {
+      x: documentPoint.x - viewport.pageX,
+      y: documentPoint.y - viewport.pageY,
+    };
     await this.sendInSession(
       "Input.dispatchMouseEvent",
-      { type: "mouseMoved", x, y },
+      { type: "mouseMoved", ...viewportPoint },
       debuggerSessionId,
     );
-    return { x, y };
+    return { viewport, viewportPoint, documentPoint };
   }
 
   private async dispatchPreparedClick(
@@ -978,14 +994,6 @@ export class CdpSession {
       buttons: 0,
       clickCount: 1,
     }, debuggerSessionId);
-  }
-
-  private async dispatchClick(
-    backendNodeId: number,
-    debuggerSessionId?: string,
-  ): Promise<void> {
-    const point = await this.prepareClick(backendNodeId, debuggerSessionId);
-    await this.dispatchPreparedClick(point, debuggerSessionId);
   }
 
   private focus(
@@ -1079,12 +1087,12 @@ export class CdpSession {
 
   private async clickPointFailure(
     record: RefRecord,
-    point: { x: number; y: number },
+    point: PreparedClick,
   ): Promise<ActionFailureReason | undefined> {
     try {
       const hit = await this.sendInSession<Protocol.DOM.GetNodeForLocationResponse>(
         "DOM.getNodeForLocation",
-        point,
+        point.documentPoint,
         record.debuggerSessionId,
       );
       if (!hit.frameId || !hit.backendNodeId) return "target_changed";
@@ -1102,7 +1110,35 @@ export class CdpSession {
         const failure = await this.probeInputTarget(objectId, "activate", sessionId, false, expectedObjectId);
         if (failure === "payment_refused") return failure;
         if (!sameFrame || record.generation !== this.generation) return "target_changed";
-        return failure;
+        if (expectedObjectId !== undefined) {
+          const { result } = await this.sendInSession<Protocol.Runtime.CallFunctionOnResponse>(
+            "Runtime.callFunctionOn", {
+              objectId,
+              functionDeclaration: `function () {
+                switch (this.localName) {
+                  case "iframe": case "frame": case "embed": return this.src;
+                  case "object": return this.data;
+                  default: return null;
+                }
+              }`,
+              returnByValue: true,
+            }, sessionId,
+          );
+          const src = result?.value;
+          if (src !== null) {
+            return typeof src === "string" && isPaymentProviderFrame(src) ? "payment_refused" : "target_changed";
+          }
+        }
+        if (failure !== undefined) return failure;
+        const { cssVisualViewport: viewport } = await this.sendInSession<Protocol.Page.GetLayoutMetricsResponse>(
+          "Page.getLayoutMetrics", undefined, sessionId,
+        );
+        if (record.generation !== this.generation ||
+          viewport.pageX !== point.viewport.pageX || viewport.pageY !== point.viewport.pageY ||
+          point.viewport.scale !== 1 || viewport.scale !== 1 || viewport.zoom !== point.viewport.zoom) {
+          return "target_changed";
+        }
+        return undefined;
       } finally {
         this.releaseObject(objectId, sessionId);
         if (expectedObjectId !== undefined) this.releaseObject(expectedObjectId, sessionId);
@@ -1983,7 +2019,7 @@ export class CdpSession {
       if (failureBeforePress !== undefined) {
         return this.actionFailure(commandId, failureBeforePress, true, true);
       }
-      await this.dispatchPreparedClick(point, record.debuggerSessionId);
+      await this.dispatchPreparedClick(point.viewportPoint, record.debuggerSessionId);
       return this.actionSuccess(commandId, false, true);
     });
   }

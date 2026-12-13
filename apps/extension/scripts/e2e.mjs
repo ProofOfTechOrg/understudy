@@ -426,7 +426,7 @@ function checkoutPage(challenge) {
       srcdoc="<p>Passive badge</p>" width="100" height="30"></iframe>
     <iframe style="position:absolute;left:-9999px" src="https://www.google.com/recaptcha/api2/bframe"
       srcdoc="<h1>Verify you are human</h1>"></iframe>
-    <iframe style="opacity:0;position:absolute" srcdoc="<h1>Verify you are human</h1>"></iframe>
+    <iframe style="opacity:0;position:absolute;pointer-events:none" srcdoc="<h1>Verify you are human</h1>"></iframe>
     <a href="#product">Product Cash on delivery available</a>
     <a href="#promo">ادفع على راحتك لمنتج اليوم</a>
     <a href="#badge">خيار ادفع الآن متاح</a>
@@ -615,6 +615,9 @@ async function runCheckoutStop(browser, service) {
     type: "navigate", commandId: "checkout-controls", url: `${service.origin}/checkout-fixture?challenge=controls`,
   }, service.cursor());
   assert(controls.event.ok === true, "could not open the checkout control fixture");
+  await readCommand(service, scenario, {
+    type: "wait", commandId: "checkout-controls-idle", for: "idle",
+  });
   for (const [label, reason] of [
     ["Covered button", "payment_refused"],
     ["Obscured button", "target_changed"],
@@ -638,11 +641,14 @@ async function runCheckoutStop(browser, service) {
       url: `${service.origin}/checkout-fixture?challenge=${challenge}`,
     }, service.cursor());
     assert(navigation.event.ok === true, `could not open the ${challenge} fixture`);
+    await readCommand(service, scenario, {
+      type: "wait", commandId: `challenge-idle-${challenge}`, for: "idle",
+    });
     const { frame } = await readCommand(service, scenario, {
       type: "capture_elements", commandId: `capture-${challenge}`, scope: "document", view: "all", limit: 10, changesOnly: false,
     });
     assert(frame.event.status === "error" && frame.event.reason === "security_check",
-      `did not stop for the ${challenge} verification prompt`);
+      `did not stop for the ${challenge} verification prompt: ${JSON.stringify(frame.event)}`);
   }
   await closeScenario(browser, service, scenario);
 
