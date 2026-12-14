@@ -11,11 +11,12 @@ name: Release
 # change to a version and changelog that did not include it, so fail before
 # installing or publishing anything.
 #
-# Requires the NPM_TOKEN repo secret: an npm automation token with publish
-# rights on the @understudy scope (the org must exist on npm first). Without
-# it the publish step fails loudly with ENEEDAUTH — nothing partial happens.
-# apps/* are private and never publish. Provenance: id-token: write +
-# NPM_CONFIG_PROVENANCE below.
+# Publishes through npm trusted publishing (GitHub Actions OIDC); no npm
+# token is stored. Each public package needs a trusted publisher on npmjs.com
+# with organization ProofOfTechOrg, repository understudy, workflow filename
+# release.yml, no environment, and npm publish allowed. A package without one
+# fails its publish with an authentication error. apps/* are private and never
+# publish. Provenance: id-token: write + PNPM_CONFIG_PROVENANCE below.
 
 on:
   push:
@@ -43,11 +44,14 @@ jobs:
       # Reads the pnpm version from package.json "packageManager".
       - uses: pnpm/action-setup@v6
 
+      # Node 24 bundles npm 11, which supports trusted publishing (Node 22's
+      # npm 10 does not), so OIDC works whether changesets publishes through
+      # pnpm or npm. No registry-url: setup-node would write an .npmrc token
+      # line, and OIDC is the only credential here.
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
-          registry-url: https://registry.npmjs.org
 
       - name: Refuse pending changesets (freeze-window tripwire)
         run: |
@@ -72,5 +76,7 @@ jobs:
           publish: pnpm changeset publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_PROVENANCE: 'true'
+          # changeset publish runs pnpm publish, and pnpm 11 reads PNPM_CONFIG_*
+          # env config, not NPM_CONFIG_*. true makes provenance required rather
+          # than best-effort.
+          PNPM_CONFIG_PROVENANCE: 'true'
