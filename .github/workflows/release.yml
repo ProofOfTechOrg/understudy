@@ -14,8 +14,10 @@ name: Release
 # Publishes through npm trusted publishing (GitHub Actions OIDC); no npm
 # token is stored. Each public package needs a trusted publisher on npmjs.com
 # with organization ProofOfTechOrg, repository understudy, workflow filename
-# release.yml, no environment, and npm publish allowed. A package without one
-# fails its publish with an authentication error. apps/* are private and never
+# release.yml, no environment, and npm publish allowed. pnpm only warns when
+# the token exchange fails, so a package without one reaches the registry
+# without credentials and the registry rejects it (often as E404). apps/* are
+# private and never
 # publish. Provenance: id-token: write + PNPM_CONFIG_PROVENANCE below.
 
 on:
@@ -62,8 +64,10 @@ jobs:
             exit 1
           fi
 
+      # The job can mint a publish token through OIDC, so dependency install
+      # scripts do not run here; the published packages build with tsc alone.
       - name: Install (frozen lockfile)
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       # prepublishOnly builds each package again at publish time; this build
       # front-loads failures so a broken build never reaches the registry.
