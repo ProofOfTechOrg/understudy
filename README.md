@@ -80,7 +80,7 @@ The Version workflow opens or updates the `Version Packages` pull request agains
 
 The Release workflow publishes the promoted versions with npm provenance. It rejects `master` commits that contain pending changesets. If another changeset reaches `dev` before promotion, merge the regenerated `Version Packages` pull request and update the promotion.
 
-Do not merge `master` back into `dev`. `NPM_TOKEN` needs publish access to the `@understudy` scope.
+Do not merge `master` back into `dev`. The Release workflow publishes through npm trusted publishing, with no stored npm token: each published `@understudy` package needs a trusted publisher on npmjs.com for repository `ProofOfTechOrg/understudy` and workflow `release.yml`, with `npm publish` allowed.
 
 The Deploy workflow attempts a staging update after every `dev` push. The `staging` GitHub environment must provide its scoped `CLOUDFLARE_API_TOKEN` before the upload can run. After the one-time protocol-3 cutover, the workflow updates production after every `master` push. Production deployment first rebuilds the store extension and requires its normalized contents to match `apps/extension/store-release.json` in the `published` state.
 
