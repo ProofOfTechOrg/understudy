@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "extensionId": "lbmbdjjaodgipnleaggclnobbijpadee",
-  "version": "0.1.2",
-  "status": "in_review",
-  "sourceCommit": null,
-  "zipSha256": "1a1bf97744fa24ca00e8b31b722d18e291f383dc8d174c98d888a67fd1a4cabe",
-  "contentSha256": "20b6d84263642d5a949bd9cef9cc3fc80c11f12e5194e10d4b52ddd422dca07b"
+  "version": "0.2.0",
+  "status": "published",
+  "sourceCommit": "0192bfeca2c4cc1090c17383b16c5aeb4ee615ea",
+  "zipSha256": "3fd36532f8d2d9dea2a32fa8eafa4d1da0cae5ab5768b128fa79832fdaeb5b8c",
+  "contentSha256": "f99e644aa10cdffafca72b2c3be6e92b7650ff99b42a1dba0460e0f0cbb3b722"
 }
