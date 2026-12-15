@@ -23,7 +23,7 @@ that commit and the raw ZIP SHA-256 outside Git while review is pending.
 After Chrome Web Store reports the item as published, return to the exact source commit and record the published artifact:
 
 ```bash
-pnpm --filter @understudy/extension record:store-release -- \
+pnpm --filter @understudy/extension record:store-release \
   --status published \
   --source-commit source_commit_sha
 pnpm --filter @understudy/extension verify:store-release
