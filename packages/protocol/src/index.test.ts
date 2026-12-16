@@ -366,21 +366,6 @@ describe("page_request protocol", () => {
   });
 });
 
-describe("origin data clear", () => {
-  it("parses clear_origin_data as a non-write command that carries no origin list", () => {
-    // #given
-    const command = { type: "clear_origin_data", commandId: "clear" };
-
-    // #then
-    expect(CommandSchema.safeParse(command).success).toBe(true);
-    expect(CommandSchema.safeParse({ ...command, origins: ["https://shop.example"] }).success).toBe(false);
-    expect(isWriteCommand(command as Command)).toBe(false);
-    expect(isCommandResultEvent("clear_origin_data", "action_result")).toBe(true);
-    expect(PROTOCOL_CAPABILITIES).toContain("origin-data-clear-v1");
-    expect(ATTENDED_PROTOCOL_CAPABILITIES).not.toContain("origin-data-clear-v1");
-  });
-});
-
 describe("user agent suffix", () => {
   const provision = {
     type: "provision",

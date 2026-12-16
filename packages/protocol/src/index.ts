@@ -503,7 +503,6 @@ export const CommandSchema = z.discriminatedUnion("type", [
   WaitCommandSchema,
   strictObject({ type: z.literal("resolve_ref"), ...CommandBase, ref: RefSchema }),
   strictObject({ type: z.literal("get_tabs"), ...CommandBase }),
-  strictObject({ type: z.literal("clear_origin_data"), ...CommandBase }),
   strictObject({ type: z.literal("switch_tab"), ...CommandBase, tabId: NonnegativeIntSchema }),
   PageRequestCommandSchema,
 ]);
@@ -539,7 +538,6 @@ export const PROTOCOL_CAPABILITIES = [
   "owned-window-inventory-v1",
   "semantic-elements-v1",
   "page-request-v1",
-  "origin-data-clear-v1",
   "user-agent-v1",
 ] as const;
 export const ProtocolCapabilitySchema = z.enum(PROTOCOL_CAPABILITIES);
@@ -679,7 +677,6 @@ const COMMAND_RESULT_EVENT_TYPES = {
   wait: ["action_result"],
   resolve_ref: ["action_result"],
   get_tabs: ["tabs_result", "action_result"],
-  clear_origin_data: ["action_result"],
   switch_tab: ["action_result"],
   page_request: ["page_request_result", "action_result"],
 } as const satisfies Record<CommandType, readonly EventType[]>;
