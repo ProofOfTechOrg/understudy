@@ -1,5 +1,6 @@
 import {
   PageRequestWritePolicySchema,
+  UserAgentSuffixSchema,
   resolvePageRequestUrl,
   type AssignmentInventory,
   type OwnedWindow,
@@ -33,6 +34,7 @@ export interface ProvisionInput {
   browserEpoch: string;
   allowedOrigins: string[];
   pageRequestWrites?: PageRequestWritePolicy;
+  userAgentSuffix?: string;
   policyVersion: number;
   sessionTicket: string;
 }
@@ -164,6 +166,7 @@ export class SessionManager implements RuntimeHost {
         browserEpoch: input.browserEpoch,
         allowedOrigins: [...input.allowedOrigins],
         ...(input.pageRequestWrites === undefined ? {} : { pageRequestWrites: input.pageRequestWrites }),
+        ...(input.userAgentSuffix === undefined ? {} : { userAgentSuffix: input.userAgentSuffix }),
         policyVersion: input.policyVersion,
         tabId: tab.id,
         windowId: createdWindow.id,
@@ -561,7 +564,8 @@ export class SessionManager implements RuntimeHost {
           existing.assignment.policyVersion !== input.policyVersion ||
           existing.assignment.cleanupIntent !== undefined ||
           !sameOrigins(existing.assignment.allowedOrigins, input.allowedOrigins) ||
-          !samePageRequestWrites(existing.assignment.pageRequestWrites, input.pageRequestWrites)
+          !samePageRequestWrites(existing.assignment.pageRequestWrites, input.pageRequestWrites) ||
+          existing.assignment.userAgentSuffix !== input.userAgentSuffix
         ) {
           throw new Error("lease assignment conflict");
         }
@@ -934,10 +938,11 @@ function emptyManagerState(): PersistedManagerState {
 function parseManagedAssignments(values: unknown[]): ManagedAssignment[] {
   return values.flatMap((value) => {
     if (!isAssignmentShape(value)) return [];
-    const { sensitive, pageRequestWrites, ...item } = value as Omit<ManagedAssignment, "policyVersion"> & {
+    const { sensitive, pageRequestWrites, userAgentSuffix, ...item } = value as Omit<ManagedAssignment, "policyVersion"> & {
       policyVersion?: unknown;
       sensitive?: true;
     };
+    const suffix = UserAgentSuffixSchema.safeParse(userAgentSuffix);
     const writePolicy = PageRequestWritePolicySchema.safeParse(pageRequestWrites);
     // A stored assignment from an earlier development build can flag a window with payment card input.
     return [{
@@ -945,6 +950,7 @@ function parseManagedAssignments(values: unknown[]): ManagedAssignment[] {
       ...(writePolicy.success && writePolicy.data.every((rule) => item.allowedOrigins.includes(rule.origin))
         ? { pageRequestWrites: writePolicy.data }
         : {}),
+      ...(suffix.success ? { userAgentSuffix: suffix.data } : {}),
       ...(sensitive === true && item.cleanupIntent !== "discard"
         ? { cleanupIntent: "release" as const }
         : {}),

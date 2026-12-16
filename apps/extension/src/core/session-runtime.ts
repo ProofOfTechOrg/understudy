@@ -26,6 +26,7 @@ export interface RuntimeAssignment {
   browserEpoch: string;
   allowedOrigins: string[];
   pageRequestWrites?: PageRequestWritePolicy;
+  userAgentSuffix?: string;
   policyVersion: number;
   tabId: number;
   windowId: number;
@@ -101,6 +102,9 @@ export class SessionRuntime {
     try {
       await cdp.enableDomains();
       await cdp.enableUnattendedContainment(this.assignment.allowedOrigins, this.assignment.pageRequestWrites);
+      if (this.assignment.userAgentSuffix !== undefined) {
+        await cdp.enableUserAgentSuffix(this.assignment.userAgentSuffix);
+      }
     } catch (error) {
       await cdp.detach().catch(() => {});
       throw error;
@@ -112,6 +116,9 @@ export class SessionRuntime {
     const cdp = await CdpSession.create(this.tabId, this.sessionId);
     await cdp.reconcile();
     await cdp.enableUnattendedContainment(this.assignment.allowedOrigins, this.assignment.pageRequestWrites);
+    if (this.assignment.userAgentSuffix !== undefined) {
+      await cdp.enableUserAgentSuffix(this.assignment.userAgentSuffix);
+    }
     this.cdp = cdp;
   }
 

@@ -245,6 +245,7 @@ export class CdpSession {
   private genPersistChain: Promise<unknown> = Promise.resolve();
   private allowedOrigins: Set<string> | null = null;
   private pageRequestWrites: PageRequestWritePolicy = [];
+  private userAgentOverride: string | null = null;
   private semanticCache: SemanticCache | null = null;
   private deltaBaseline: SemanticCache | null = null;
   private readonly cursors = new Map<string, ElementCursor>();
@@ -341,6 +342,7 @@ export class CdpSession {
     this.enabled = false;
     if (this.allowedOrigins !== null) this.allowedOrigins = new Set();
     this.pageRequestWrites = [];
+    this.userAgentOverride = null;
     this.frameSessions.clear();
     this.frameParents.clear();
     this.semanticCache = null;
@@ -380,6 +382,20 @@ export class CdpSession {
       ],
     });
     await this.configureAutoAttach(undefined, true);
+  }
+
+  async enableUserAgentSuffix(suffix: string): Promise<void> {
+    this.userAgentOverride = `${navigator.userAgent}${suffix}`;
+    await this.send("Emulation.setUserAgentOverride", { userAgent: this.userAgentOverride });
+    for (const frame of this.frameSessions.values()) {
+      if (frame.sessionId !== undefined) {
+        await this.sendInSession(
+          "Emulation.setUserAgentOverride",
+          { userAgent: this.userAgentOverride },
+          frame.sessionId,
+        );
+      }
+    }
   }
 
   private configureAutoAttach(
@@ -445,6 +461,13 @@ export class CdpSession {
         this.sendInSession("Runtime.enable", undefined, childSessionId),
       ]);
       await this.configureAutoAttach(childSessionId, unattended);
+      if (this.userAgentOverride !== null) {
+        await this.sendInSession(
+          "Emulation.setUserAgentOverride",
+          { userAgent: this.userAgentOverride },
+          childSessionId,
+        );
+      }
       await this.sendInSession(
         "Runtime.runIfWaitingForDebugger",
         undefined,

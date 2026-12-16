@@ -404,6 +404,8 @@ export function resolvePageRequestUrl(
   }
 }
 
+export const UserAgentSuffixSchema = z.string().regex(/^[\x20-\x7e]{1,64}$/);
+
 export const PageRequestWritePolicySchema = z.array(strictObject({
   origin: PageRequestOriginSchema,
   method: PageRequestWriteMethodSchema,
@@ -536,6 +538,7 @@ export const PROTOCOL_CAPABILITIES = [
   "owned-window-inventory-v1",
   "semantic-elements-v1",
   "page-request-v1",
+  "user-agent-v1",
 ] as const;
 export const ProtocolCapabilitySchema = z.enum(PROTOCOL_CAPABILITIES);
 export type ProtocolCapability = z.infer<typeof ProtocolCapabilitySchema>;
@@ -981,6 +984,7 @@ export const DeviceControlServerFrameSchema = z.discriminatedUnion("type", [
     browserEpoch: IdSchema,
     allowedOrigins: z.array(AllowedOriginSchema).min(1).max(32),
     pageRequestWrites: PageRequestWritePolicySchema.optional(),
+    userAgentSuffix: UserAgentSuffixSchema.optional(),
     policyVersion: NonnegativeIntSchema,
     sessionTicket: z.string().min(1).max(4 * 1024),
   }).superRefine((frame, ctx) => {

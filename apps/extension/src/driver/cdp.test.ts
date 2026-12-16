@@ -1887,3 +1887,92 @@ describe("CdpSession OOPIF routing", () => {
     expect(session.frameSessions.has("great-grandchild-frame")).toBe(false);
   });
 });
+
+describe("CdpSession user agent suffix", () => {
+  const BROWSER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/150.0.0.0 Safari/537.36";
+
+  async function userAgentSession(): Promise<{
+    session: CdpSession;
+    sendCommand: ReturnType<typeof vi.fn>;
+  }> {
+    const sendCommand = vi.fn(async (_target: unknown, method: string) =>
+      method === "Page.getFrameTree"
+        ? { frameTree: { frame: { id: "child-target", loaderId: "loader", url: "https://shop.example/" } } }
+        : {},
+    );
+    vi.stubGlobal("navigator", { userAgent: BROWSER_AGENT });
+    vi.stubGlobal("browser", {
+      storage: {
+        session: {
+          get: vi.fn().mockResolvedValue({}),
+          set: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+      debugger: { sendCommand },
+    });
+    return { session: await CdpSession.create(7, TEST_SCOPE), sendCommand };
+  }
+
+  const overrideCalls = (sendCommand: ReturnType<typeof vi.fn>) =>
+    sendCommand.mock.calls.filter((call) => call[1] === "Emulation.setUserAgentOverride");
+
+  it("overrides the owned tab with the browser's own agent plus the suffix", async () => {
+    const { session, sendCommand } = await userAgentSession();
+
+    await session.enableUserAgentSuffix(" NomixFootprint");
+
+    expect(overrideCalls(sendCommand)).toEqual([
+      [{ tabId: 7 }, "Emulation.setUserAgentOverride", { userAgent: `${BROWSER_AGENT} NomixFootprint` }],
+    ]);
+  });
+
+  it("overrides each auto-attached child session before resuming it", async () => {
+    const { session, sendCommand } = await userAgentSession();
+    await session.enableUserAgentSuffix(" NomixFootprint");
+    sendCommand.mockClear();
+
+    await session.handleAttachedTarget(undefined, {
+      sessionId: "child-session",
+      targetInfo: { type: "iframe", targetId: "child-target" },
+    }, true);
+
+    const methods = sendCommand.mock.calls.map((call) => call[1]);
+    expect(overrideCalls(sendCommand)).toEqual([
+      [
+        { tabId: 7, sessionId: "child-session" },
+        "Emulation.setUserAgentOverride",
+        { userAgent: `${BROWSER_AGENT} NomixFootprint` },
+      ],
+    ]);
+    expect(methods.indexOf("Emulation.setUserAgentOverride")).toBeLessThan(
+      methods.indexOf("Runtime.runIfWaitingForDebugger"),
+    );
+  });
+
+  it("overrides a child session that attached before the suffix was enabled", async () => {
+    const { session, sendCommand } = await userAgentSession();
+    await session.handleAttachedTarget(undefined, {
+      sessionId: "child-session",
+      targetInfo: { type: "iframe", targetId: "child-target" },
+    }, true);
+    sendCommand.mockClear();
+
+    await session.enableUserAgentSuffix(" NomixFootprint");
+
+    expect(overrideCalls(sendCommand).map((call) => call[0])).toEqual([
+      { tabId: 7 },
+      { tabId: 7, sessionId: "child-session" },
+    ]);
+  });
+
+  it("leaves child sessions alone when no suffix was requested", async () => {
+    const { session, sendCommand } = await userAgentSession();
+
+    await session.handleAttachedTarget(undefined, {
+      sessionId: "child-session",
+      targetInfo: { type: "iframe", targetId: "child-target" },
+    }, true);
+
+    expect(overrideCalls(sendCommand)).toEqual([]);
+  });
+});
