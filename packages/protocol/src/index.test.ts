@@ -366,6 +366,45 @@ describe("page_request protocol", () => {
   });
 });
 
+describe("origin data clear", () => {
+  it("parses clear_origin_data as a non-write command that carries no origin list", () => {
+    // #given
+    const command = { type: "clear_origin_data", commandId: "clear" };
+
+    // #then
+    expect(CommandSchema.safeParse(command).success).toBe(true);
+    expect(CommandSchema.safeParse({ ...command, origins: ["https://shop.example"] }).success).toBe(false);
+    expect(isWriteCommand(command as Command)).toBe(false);
+    expect(isCommandResultEvent("clear_origin_data", "action_result")).toBe(true);
+    expect(PROTOCOL_CAPABILITIES).toContain("origin-data-clear-v1");
+    expect(ATTENDED_PROTOCOL_CAPABILITIES).not.toContain("origin-data-clear-v1");
+  });
+});
+
+describe("user agent suffix", () => {
+  const provision = {
+    type: "provision",
+    sessionId: "session",
+    leaseId: "lease",
+    browserEpoch: "browser",
+    leaseEpoch: 1,
+    policyVersion: 1,
+    sessionTicket: "synthetic",
+    allowedOrigins: ["https://shop.example"],
+  };
+
+  it("accepts a printable ASCII suffix on the provision frame", () => {
+    expect(DeviceControlServerFrameSchema.safeParse({ ...provision, userAgentSuffix: " NomixFootprint" }).success).toBe(true);
+    expect(DeviceControlServerFrameSchema.safeParse(provision).success).toBe(true);
+    expect(PROTOCOL_CAPABILITIES).toContain("user-agent-v1");
+    expect(ATTENDED_PROTOCOL_CAPABILITIES).not.toContain("user-agent-v1");
+  });
+
+  it.each(["", " bad\r\nx-header: 1", " é", " ".repeat(65)])("rejects the suffix %j", (userAgentSuffix) => {
+    expect(DeviceControlServerFrameSchema.safeParse({ ...provision, userAgentSuffix }).success).toBe(false);
+  });
+});
+
 describe("EventSchema", () => {
   it("round-trips an accessibility snapshot with its attached target identity", () => {
     const ev = {

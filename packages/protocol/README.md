@@ -22,10 +22,10 @@ Protocol 1 and 2 may retain non-secret attended reads during transition. The ret
 
 | Command | Class |
 |---|---|
-| `snapshot`, `capture_elements`, `find_elements`, `inspect_elements`, `continue_elements`, `get_tabs`, `wait`, `resolve_ref` | Read |
+| `snapshot`, `capture_elements`, `find_elements`, `inspect_elements`, `continue_elements`, `get_tabs`, `wait`, `resolve_ref`, `clear_origin_data` | Read |
 | `click`, `type`, `key`, `navigate`, `scroll`, `switch_tab` | Write |
 
-Use `isWriteCommand` or `WRITE_COMMAND_TYPES`; do not maintain a second classification. `resolve_ref` is internal.
+Use `isWriteCommand` or `WRITE_COMMAND_TYPES`; do not maintain a second classification. `resolve_ref` is internal. `clear_origin_data` is idempotent and takes no origin list: the extension clears cookies, local storage, IndexedDB and cache storage for the lease's allowed origins only (capability `origin-data-clear-v1`). The optional provision field `userAgentSuffix` (capability `user-agent-v1`) is appended to the browser's own user agent on the owned tab and each child target.
 
 The HTTP layer must enforce `COMMAND_HTTP_BODY_MAX_BYTES` before parsing. WebSocket layers must enforce `DEVICE_CONTROL_FRAME_MAX_BYTES` and `SESSION_RESULT_FRAME_MAX_BYTES` before parsing.
 

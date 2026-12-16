@@ -1887,3 +1887,156 @@ describe("CdpSession OOPIF routing", () => {
     expect(session.frameSessions.has("great-grandchild-frame")).toBe(false);
   });
 });
+
+describe("CdpSession user agent suffix", () => {
+  const BROWSER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/150.0.0.0 Safari/537.36";
+
+  async function userAgentSession(): Promise<{
+    session: CdpSession;
+    sendCommand: ReturnType<typeof vi.fn>;
+  }> {
+    const sendCommand = vi.fn(async (_target: unknown, method: string) =>
+      method === "Page.getFrameTree"
+        ? { frameTree: { frame: { id: "child-target", loaderId: "loader", url: "https://shop.example/" } } }
+        : {},
+    );
+    vi.stubGlobal("navigator", { userAgent: BROWSER_AGENT });
+    vi.stubGlobal("browser", {
+      storage: {
+        session: {
+          get: vi.fn().mockResolvedValue({}),
+          set: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+      debugger: { sendCommand },
+    });
+    return { session: await CdpSession.create(7, TEST_SCOPE), sendCommand };
+  }
+
+  const overrideCalls = (sendCommand: ReturnType<typeof vi.fn>) =>
+    sendCommand.mock.calls.filter((call) => call[1] === "Emulation.setUserAgentOverride");
+
+  it("overrides the owned tab with the browser's own agent plus the suffix", async () => {
+    const { session, sendCommand } = await userAgentSession();
+
+    await session.enableUserAgentSuffix(" NomixFootprint");
+
+    expect(overrideCalls(sendCommand)).toEqual([
+      [{ tabId: 7 }, "Emulation.setUserAgentOverride", { userAgent: `${BROWSER_AGENT} NomixFootprint` }],
+    ]);
+  });
+
+  it("overrides each auto-attached child session before resuming it", async () => {
+    const { session, sendCommand } = await userAgentSession();
+    await session.enableUserAgentSuffix(" NomixFootprint");
+    sendCommand.mockClear();
+
+    await session.handleAttachedTarget(undefined, {
+      sessionId: "child-session",
+      targetInfo: { type: "iframe", targetId: "child-target" },
+    }, true);
+
+    const methods = sendCommand.mock.calls.map((call) => call[1]);
+    expect(overrideCalls(sendCommand)).toEqual([
+      [
+        { tabId: 7, sessionId: "child-session" },
+        "Emulation.setUserAgentOverride",
+        { userAgent: `${BROWSER_AGENT} NomixFootprint` },
+      ],
+    ]);
+    expect(methods.indexOf("Emulation.setUserAgentOverride")).toBeLessThan(
+      methods.indexOf("Runtime.runIfWaitingForDebugger"),
+    );
+  });
+
+  it("overrides a child session that attached before the suffix was enabled", async () => {
+    const { session, sendCommand } = await userAgentSession();
+    await session.handleAttachedTarget(undefined, {
+      sessionId: "child-session",
+      targetInfo: { type: "iframe", targetId: "child-target" },
+    }, true);
+    sendCommand.mockClear();
+
+    await session.enableUserAgentSuffix(" NomixFootprint");
+
+    expect(overrideCalls(sendCommand).map((call) => call[0])).toEqual([
+      { tabId: 7 },
+      { tabId: 7, sessionId: "child-session" },
+    ]);
+  });
+
+  it("leaves child sessions alone when no suffix was requested", async () => {
+    const { session, sendCommand } = await userAgentSession();
+
+    await session.handleAttachedTarget(undefined, {
+      sessionId: "child-session",
+      targetInfo: { type: "iframe", targetId: "child-target" },
+    }, true);
+
+    expect(overrideCalls(sendCommand)).toEqual([]);
+  });
+});
+
+describe("CdpSession clearOriginData", () => {
+  async function clearSession(
+    allowedOrigins: string[] | null,
+    failOrigin?: string,
+  ): Promise<{ session: CdpSession; sendCommand: ReturnType<typeof vi.fn> }> {
+    const sendCommand = vi.fn(async (_target: unknown, method: string, params?: { origin?: string }) => {
+      if (method === "Storage.clearDataForOrigin" && params?.origin === failOrigin) {
+        throw new Error("Permission denied");
+      }
+      return {};
+    });
+    vi.stubGlobal("browser", {
+      storage: {
+        session: {
+          get: vi.fn().mockResolvedValue({}),
+          set: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+      debugger: { sendCommand },
+    });
+    const session = await CdpSession.create(7, TEST_SCOPE);
+    if (allowedOrigins !== null) await session.enableUnattendedContainment(allowedOrigins);
+    sendCommand.mockClear();
+    return { session, sendCommand };
+  }
+
+  it("clears cookies and site storage for each lease origin and no other data", async () => {
+    // #given a lease over two origins
+    const { session, sendCommand } = await clearSession(["https://shop.example", "https://pay.example"]);
+
+    // #when
+    const result = await session.clearOriginData("clear");
+
+    // #then only per-origin clears run: no browser-wide cookie or storage clear
+    const storageTypes = "cookies,local_storage,indexeddb,cache_storage";
+    expect(sendCommand.mock.calls).toEqual([
+      [{ tabId: 7 }, "Storage.clearDataForOrigin", { origin: "https://shop.example", storageTypes }],
+      [{ tabId: 7 }, "Storage.clearDataForOrigin", { origin: "https://pay.example", storageTypes }],
+    ]);
+    expect(result).toMatchObject({ type: "action_result", commandId: "clear", ok: true });
+  });
+
+  it("fails after attempting every origin when one clear is refused", async () => {
+    const { session, sendCommand } = await clearSession(
+      ["https://shop.example", "https://pay.example"],
+      "https://shop.example",
+    );
+
+    const result = await session.clearOriginData("clear");
+
+    expect(sendCommand).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ type: "action_result", commandId: "clear", ok: false, reason: "action_failed" });
+  });
+
+  it("refuses without a lease origin policy and clears nothing", async () => {
+    const { session, sendCommand } = await clearSession(null);
+
+    const result = await session.clearOriginData("clear");
+
+    expect(sendCommand).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ type: "action_result", commandId: "clear", ok: false, reason: "action_failed" });
+  });
+});

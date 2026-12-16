@@ -404,6 +404,8 @@ export function resolvePageRequestUrl(
   }
 }
 
+export const UserAgentSuffixSchema = z.string().regex(/^[\x20-\x7e]{1,64}$/);
+
 export const PageRequestWritePolicySchema = z.array(strictObject({
   origin: PageRequestOriginSchema,
   method: PageRequestWriteMethodSchema,
@@ -501,6 +503,7 @@ export const CommandSchema = z.discriminatedUnion("type", [
   WaitCommandSchema,
   strictObject({ type: z.literal("resolve_ref"), ...CommandBase, ref: RefSchema }),
   strictObject({ type: z.literal("get_tabs"), ...CommandBase }),
+  strictObject({ type: z.literal("clear_origin_data"), ...CommandBase }),
   strictObject({ type: z.literal("switch_tab"), ...CommandBase, tabId: NonnegativeIntSchema }),
   PageRequestCommandSchema,
 ]);
@@ -536,6 +539,8 @@ export const PROTOCOL_CAPABILITIES = [
   "owned-window-inventory-v1",
   "semantic-elements-v1",
   "page-request-v1",
+  "origin-data-clear-v1",
+  "user-agent-v1",
 ] as const;
 export const ProtocolCapabilitySchema = z.enum(PROTOCOL_CAPABILITIES);
 export type ProtocolCapability = z.infer<typeof ProtocolCapabilitySchema>;
@@ -674,6 +679,7 @@ const COMMAND_RESULT_EVENT_TYPES = {
   wait: ["action_result"],
   resolve_ref: ["action_result"],
   get_tabs: ["tabs_result", "action_result"],
+  clear_origin_data: ["action_result"],
   switch_tab: ["action_result"],
   page_request: ["page_request_result", "action_result"],
 } as const satisfies Record<CommandType, readonly EventType[]>;
@@ -981,6 +987,7 @@ export const DeviceControlServerFrameSchema = z.discriminatedUnion("type", [
     browserEpoch: IdSchema,
     allowedOrigins: z.array(AllowedOriginSchema).min(1).max(32),
     pageRequestWrites: PageRequestWritePolicySchema.optional(),
+    userAgentSuffix: UserAgentSuffixSchema.optional(),
     policyVersion: NonnegativeIntSchema,
     sessionTicket: z.string().min(1).max(4 * 1024),
   }).superRefine((frame, ctx) => {

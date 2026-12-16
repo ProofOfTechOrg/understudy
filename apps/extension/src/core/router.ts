@@ -214,6 +214,8 @@ async function routeCommandUnchecked(
           s.resolveRefCheck(cmd.commandId, ref),
         );
       }
+      case "clear_origin_data":
+        return await withSession(session, cmd.commandId, (s) => s.clearOriginData(cmd.commandId));
       case "get_tabs":
         return await routeGetTabs(cmd.commandId, session);
       case "switch_tab":
