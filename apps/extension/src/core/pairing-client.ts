@@ -11,6 +11,7 @@ import {
   readBoundedJson,
   withRequestDeadline,
 } from "./request-deadline";
+import { NOMIX_BRAND } from "../brand";
 import { SERVICE_ORIGIN, isServiceOrigin } from "../service-origin";
 
 export const DEFAULT_SERVICE_ORIGIN = SERVICE_ORIGIN;
@@ -470,7 +471,11 @@ export async function redeemPairingOffer(
   claimId: string = createPairingClaimId(),
 ): Promise<PairingResult> {
   if (!/^[A-Za-z0-9_-]{43}$/.test(offer)) {
-    throw new PairingError("The dashboard sent an invalid pairing offer. Generate a new one.");
+    throw new PairingError(
+      NOMIX_BRAND
+        ? "This pairing link is not valid. Create a new one."
+        : "The dashboard sent an invalid pairing offer. Generate a new one.",
+    );
   }
   if (
     previousCredential !== undefined &&
@@ -506,7 +511,9 @@ export async function redeemPairingOffer(
   }
   if (response.status === 404) {
     throw new PairingError(
-      "That offer is invalid or has expired. Generate a fresh one in the dashboard.",
+      NOMIX_BRAND
+        ? "This pairing link is not valid or has expired. Create a new one."
+        : "That offer is invalid or has expired. Generate a fresh one in the dashboard.",
       404,
     );
   }

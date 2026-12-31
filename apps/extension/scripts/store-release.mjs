@@ -24,6 +24,26 @@ const STORE_MATCHES = [
   PRODUCTION_ORIGIN,
   ...targets.production.additionalServiceOrigins,
 ].map((origin) => `${origin}/*`);
+const nomix = JSON.parse(
+  await readFile(new URL("../brands/nomix/brand.json", import.meta.url), "utf8"),
+);
+const BRANDS = {
+  understudy: {
+    extensionId: EXTENSION_ID,
+    name: "Understudy Beta",
+    homepage: `${PRODUCTION_ORIGIN}/dashboard`,
+    matches: STORE_MATCHES,
+    artifactName: "understudyextension",
+  },
+  nomix: {
+    extensionId: nomix.extensionId,
+    name: nomix.name,
+    homepage: nomix.homepageUrl,
+    matches: [`${nomix.serviceOrigin}/*`],
+    artifactName: nomix.artifactName,
+  },
+};
+const EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 
@@ -39,7 +59,16 @@ export async function contentDigest(root) {
   return sha256(Buffer.from(inventory.join("")));
 }
 
-export function validateRelease(value, allowInReview = false) {
+function brandNamed(brandName) {
+  if (!Object.hasOwn(BRANDS, brandName)) throw new Error("extension brand is unknown");
+  return BRANDS[brandName];
+}
+
+export function validateRelease(value, allowInReview = false, brandName = "understudy") {
+  const { extensionId } = brandNamed(brandName);
+  if (!EXTENSION_ID_PATTERN.test(extensionId ?? "")) {
+    throw new Error("the brand has no Chrome Web Store item ID yet");
+  }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error("store release must be an object");
   }
@@ -56,7 +85,7 @@ export function validateRelease(value, allowInReview = false) {
   if (JSON.stringify(fields) !== JSON.stringify(expectedFields)) {
     throw new Error("store release fields are invalid");
   }
-  if (value.schemaVersion !== 1 || value.extensionId !== EXTENSION_ID) {
+  if (value.schemaVersion !== 1 || value.extensionId !== extensionId) {
     throw new Error("store release identity is invalid");
   }
   if (!/^\d+\.\d+\.\d+$/.test(value.version)) {
@@ -80,22 +109,28 @@ export function validateRelease(value, allowInReview = false) {
   return value;
 }
 
-export function validateStoreManifest(manifest, expectedVersion, allowLegacyPairing = false) {
-  if (manifest.name !== "Understudy Beta" || manifest.version !== expectedVersion) {
+export function validateStoreManifest(
+  manifest,
+  expectedVersion,
+  allowLegacyPairing = false,
+  brandName = "understudy",
+) {
+  const brand = brandNamed(brandName);
+  if (manifest.name !== brand.name || manifest.version !== expectedVersion) {
     throw new Error("store manifest identity does not match the release");
   }
   if (Object.hasOwn(manifest, "key")) {
     throw new Error("store manifest must not contain a pinned extension key");
   }
-  if (manifest.homepage_url !== `${PRODUCTION_ORIGIN}/dashboard`) {
+  if (manifest.homepage_url !== brand.homepage) {
     throw new Error("store manifest homepage is not production");
   }
   const hostMatches = JSON.stringify(manifest.host_permissions);
   const externalMatches = JSON.stringify(manifest.externally_connectable?.matches);
-  const expectedMatches = JSON.stringify(STORE_MATCHES);
+  const expectedMatches = JSON.stringify(brand.matches);
   if (hostMatches === expectedMatches && externalMatches === expectedMatches) return;
 
-  if (allowLegacyPairing && expectedVersion === "0.1.2") {
+  if (brandName === "understudy" && allowLegacyPairing && expectedVersion === "0.1.2") {
     const legacyMatches = JSON.stringify([`${PRODUCTION_ORIGIN}/*`]);
     if (
       hostMatches === legacyMatches &&
@@ -107,6 +142,28 @@ export function validateStoreManifest(manifest, expectedVersion, allowLegacyPair
   throw new Error("store manifest network origins do not match the store allowlist");
 }
 
+/**
+ * Refuses a Nomix build that can reach Understudy's service or shows its name.
+ * Message types, storage keys and the licence notices keep the lower-case name
+ * or the notice text, which no screen shows.
+ */
+export async function assertNomixBundle(directory) {
+  const root = resolve(directory);
+  for (const path of await regularFiles(root, root)) {
+    const text = await readFile(join(root, path), "latin1");
+    if (text.includes("understudy.proofof.tech")) {
+      throw new Error(`Nomix bundle names the Understudy service in ${path}`);
+    }
+    const shown = path === "manifest.json" || path.endsWith(".html");
+    if (
+      path !== "THIRD_PARTY_NOTICES.txt" &&
+      (shown ? /understudy/i : /Understudy/).test(text)
+    ) {
+      throw new Error(`Nomix bundle shows the Understudy name in ${path}`);
+    }
+  }
+}
+
 export async function verifyStoreRelease({
   releasePath,
   directory,
@@ -114,18 +171,21 @@ export async function verifyStoreRelease({
   candidateCommit,
   allowInReview = false,
   repository = process.cwd(),
+  brand = "understudy",
 }) {
   const release = validateRelease(
     JSON.parse(await readFile(releasePath, "utf8")),
     allowInReview,
+    brand,
   );
   const manifest = JSON.parse(await readFile(join(directory, "manifest.json"), "utf8"));
-  validateStoreManifest(manifest, release.version, allowInReview);
+  validateStoreManifest(manifest, release.version, allowInReview, brand);
+  if (brand === "nomix") await assertNomixBundle(directory);
   const directoryDigest = await contentDigest(directory);
   if (directoryDigest !== release.contentSha256) {
     throw new Error("store build content does not match the recorded release");
   }
-  const resolvedZip = zipPath ?? defaultZipPath(directory, manifest.version);
+  const resolvedZip = zipPath ?? defaultZipPath(directory, manifest.version, brand);
   const zipBytes = await readFile(resolvedZip);
   const candidateZipSha256 = sha256(zipBytes);
   const extracted = await extractZip(resolvedZip);
@@ -162,12 +222,15 @@ export function assertPublishedSourceAncestor(
 }
 
 export async function recordStoreRelease(options) {
+  const brand = options.brand ?? "understudy";
   assertRecordingSource(options.sourceCommit, options.repository);
   const manifest = JSON.parse(
     await readFile(join(options.directory, "manifest.json"), "utf8"),
   );
-  validateStoreManifest(manifest, manifest.version);
-  const zipPath = options.zipPath ?? defaultZipPath(options.directory, manifest.version);
+  validateStoreManifest(manifest, manifest.version, false, brand);
+  if (brand === "nomix") await assertNomixBundle(options.directory);
+  const zipPath =
+    options.zipPath ?? defaultZipPath(options.directory, manifest.version, brand);
   const extracted = await extractZip(zipPath);
   let extractedDigest;
   try {
@@ -183,7 +246,7 @@ export async function recordStoreRelease(options) {
   const release = validateRelease(
     {
       schemaVersion: 1,
-      extensionId: EXTENSION_ID,
+      extensionId: BRANDS[brand].extensionId,
       version: manifest.version,
       status: options.status,
       sourceCommit,
@@ -191,6 +254,7 @@ export async function recordStoreRelease(options) {
       contentSha256: directoryDigest,
     },
     true,
+    brand,
   );
   const temporary = `${options.releasePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
@@ -267,8 +331,9 @@ export function validateZipEntries(listing) {
   }
 }
 
-function defaultZipPath(directory, version) {
-  return join(dirname(resolve(directory)), `understudyextension-${version}-chrome-store.zip`);
+function defaultZipPath(directory, version, brandName) {
+  const { artifactName } = brandNamed(brandName);
+  return join(dirname(resolve(directory)), `${artifactName}-${version}-chrome-store.zip`);
 }
 
 function run(command, args) {
@@ -311,6 +376,7 @@ async function main() {
     releasePath: resolve(options.release),
     directory: resolve(options.directory),
     zipPath: options.zip === undefined ? undefined : resolve(options.zip),
+    brand: options.brand,
   };
   const release =
     options.command === "verify"

@@ -65,6 +65,8 @@ stale refs. It also verifies that worker eviction expires refs and cursors.
 
 Load `.output/chrome-mv3/` for internal testing, `.output/chrome-mv3-staging/` for hosted staging, or `.output/chrome-mv3-store/` for store acceptance. The staging build has the stable extension ID `ebpcldlibljfjhcfknagjcdmhggeknfc` and connects only to `https://staging.understudy.proofof.tech`. The store build omits a pinned key and connects to Understudy at `https://understudy.proofof.tech` and Smart Compliance Platform (SCP) at `https://browser.nomixhq.com`.
 
+`build:nomix` builds Nomix Agent, the brand in `brands/nomix/`, into `.output/nomix-chrome-mv3-store/`. It connects only to `https://browser.nomixhq.com`. See [its store steps](WEBSTORE.nomix.md).
+
 `store-release.json` records the manually submitted or published Chrome Web Store artifact for ID `lbmbdjjaodgipnleaggclnobbijpadee`. Production deployment requires `status: "published"` and normalized build contents equal to that record. ZIP timestamps and compression do not affect this gate.
 
 ## Pair a browser

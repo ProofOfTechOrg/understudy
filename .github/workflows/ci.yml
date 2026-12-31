@@ -48,3 +48,9 @@ jobs:
 
       - name: Build
         run: pnpm -r build
+
+      # `pnpm -r build` makes no store build, and the Nomix brand has no other.
+      - name: Build and verify Nomix extension
+        run: |
+          pnpm --filter @understudy/extension build:nomix
+          pnpm --filter @understudy/extension verify:nomix-build

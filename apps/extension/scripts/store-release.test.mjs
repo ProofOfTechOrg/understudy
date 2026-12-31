@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertNomixBundle,
   contentDigest,
   validateRelease,
   validateStoreManifest,
@@ -80,6 +81,50 @@ describe("store release gate", () => {
   });
 });
 
+describe("Nomix store release gate", () => {
+  it("accepts the Nomix manifest only under the Nomix brand", () => {
+    expect(() => validateStoreManifest(nomixManifest(), "0.2.0", false, "nomix")).not.toThrow();
+    expect(() => validateStoreManifest(nomixManifest(), "0.2.0")).toThrow(/identity/);
+  });
+
+  it.each([
+    ["name", { name: "Understudy Beta" }, /identity/],
+    ["key", { key: "pinned" }, /pinned/],
+    ["homepage", { homepage_url: "https://understudy.proofof.tech/dashboard" }, /homepage/],
+    ["host", { host_permissions: ["<all_urls>"] }, /network origins/],
+    [
+      "pairing page host",
+      { externally_connectable: { matches: storeManifest().host_permissions } },
+      /network origins/,
+    ],
+  ])("refuses a Nomix manifest with a wrong %s", (_field, change, message) => {
+    expect(() =>
+      validateStoreManifest({ ...nomixManifest(), ...change }, "0.2.0", false, "nomix"),
+    ).toThrow(message);
+  });
+
+  it("refuses the Understudy item's release record", () => {
+    expect(() => validateRelease(releaseMarker(), false, "nomix")).toThrow();
+  });
+
+  it.each([
+    ["background.js", 'fetch("https://understudy.proofof.tech/v1")', /service/],
+    ["background.js", 'title = "Understudy"', /name/],
+    ["sidepanel.html", "<title>understudy</title>", /name/],
+  ])("refuses a bundle whose %s holds %s", async (file, content, message) => {
+    const root = await temporaryDirectory();
+    await writeFile(join(root, file), content);
+    await expect(assertNomixBundle(root)).rejects.toThrow(message);
+  });
+
+  it("accepts the wire names and the licence notices", async () => {
+    const root = await temporaryDirectory();
+    await writeFile(join(root, "background.js"), 'type === "understudy_pair_offer"');
+    await writeFile(join(root, "THIRD_PARTY_NOTICES.txt"), "Understudy adapts portions");
+    await expect(assertNomixBundle(root)).resolves.toBeUndefined();
+  });
+});
+
 async function temporaryDirectory() {
   const root = await mkdtemp(join(tmpdir(), "understudy-store-test-"));
   temporary.push(root);
@@ -96,6 +141,16 @@ function storeManifest() {
     externally_connectable: {
       matches: [...matches],
     },
+  };
+}
+
+function nomixManifest() {
+  return {
+    name: "Nomix Agent",
+    version: "0.2.0",
+    homepage_url: "https://nomixhq.com",
+    host_permissions: ["https://browser.nomixhq.com/*"],
+    externally_connectable: { matches: ["https://browser.nomixhq.com/*"] },
   };
 }
 

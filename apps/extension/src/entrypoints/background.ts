@@ -50,6 +50,7 @@ import type {
   SwMsg,
   WsStatus,
 } from "../messaging";
+import { NOMIX_BRAND } from "../brand";
 import { SERVICE_ORIGIN, SERVICE_ORIGINS } from "../service-origin";
 import { controlledTabInfo } from "../tabs";
 
@@ -105,6 +106,10 @@ let pairingRecovery: Promise<void> = Promise.resolve();
 let scheduledPairing: { serviceOrigin: string; request: number } | null = null;
 let heldPairing: HeldPairing | null = null;
 let confirmedPairing: { id: string; serviceOrigin: string; reply?: PairingReply } | null = null;
+// Nomix brand only: the offer the panel confirmed last, and the last offer
+// refused because it needed a confirmation it did not have.
+let confirmedOffer: PairingOffer | null = null;
+let refusedOffer: PairingOffer | null = null;
 
 let session: CdpSession | null = null;
 let attachedTitle: string | undefined;
@@ -161,6 +166,16 @@ export default defineBackground({
   type: "module",
   main() {
     fireAndForget("obsolete database cleanup", deleteObsoleteDatabase);
+
+    if (NOMIX_BRAND) {
+      // Chrome keeps the badge when it stops the worker; the held offer is lost.
+      setConfirmationBadge("");
+      browser.action
+        .setBadgeBackgroundColor({ color: "#2457e6" })
+        .catch((cause: unknown) => {
+          log(`badge colour failed: ${errorMessage(cause)}`, "warn");
+        });
+    }
 
     // Register synchronously (before any await) so the listeners are in place
     // the instant the SW is revived and survive across restarts.
@@ -1022,6 +1037,16 @@ function onExternalMessage(
   return true;
 }
 
+/**
+ * A Nomix pairing offer travels inside a link that anyone can send, so opening
+ * one is no consent. An Understudy offer for its own service comes from the
+ * user's signed-in dashboard.
+ */
+const CONFIRM_EVERY_NEW_PAIRING = NOMIX_BRAND;
+
+/** The claim would enrol a new device, and nobody confirmed that. */
+class UnconfirmedPairingError extends Error {}
+
 async function receivePairingOffer(
   offer: PairingOffer,
   expiresAt: number | undefined,
@@ -1053,8 +1078,13 @@ async function receivePairingOffer(
     hostingStopRequested ||
     (scheduledPairing !== null && scheduledPairing.serviceOrigin !== offer.serviceOrigin) ||
     (stagedOrigin !== null && stagedOrigin !== offer.serviceOrigin) ||
-    offer.serviceOrigin !== (profile?.serviceOrigin ?? SERVICE_ORIGIN) ||
-    (offer.serviceOrigin !== SERVICE_ORIGIN && profileClient.blockedReason() === "credential_revoked")
+    offer.serviceOrigin !==
+      (profile?.serviceOrigin ?? (CONFIRM_EVERY_NEW_PAIRING ? null : SERVICE_ORIGIN)) ||
+    ((CONFIRM_EVERY_NEW_PAIRING || offer.serviceOrigin !== SERVICE_ORIGIN) &&
+      profileClient.blockedReason() === "credential_revoked") ||
+    (CONFIRM_EVERY_NEW_PAIRING &&
+      refusedOffer !== null &&
+      samePairingOffer(refusedOffer, offer))
   ) {
     if (expiresAt === undefined) return { status: "expiry_required" };
     clearHeldPairing();
@@ -1074,10 +1104,24 @@ async function receivePairingOffer(
         ? null
         : { serviceOrigin: profile.serviceOrigin, deviceId: profile.deviceId },
     };
+    if (NOMIX_BRAND) setConfirmationBadge("1");
     broadcastState();
     return { status: "confirmation_pending", confirmationId: id };
   }
-  return schedulePairing(offer, ++hostingStopRequest);
+  if (!CONFIRM_EVERY_NEW_PAIRING) return schedulePairing(offer, ++hostingStopRequest);
+  const reply = await schedulePairing(offer, ++hostingStopRequest);
+  // The refused offer meets the condition above on this second pass, so it asks.
+  return refusedOffer !== null &&
+    samePairingOffer(refusedOffer, offer) &&
+    stopAtReceipt === lastStopAllRequest
+    ? receivePairingOffer(offer, expiresAt)
+    : reply;
+}
+
+function setConfirmationBadge(text: "" | "1"): void {
+  browser.action.setBadgeText({ text }).catch((cause: unknown) => {
+    log(`badge update failed: ${errorMessage(cause)}`, "warn");
+  });
 }
 
 function externalPairingStatus({
@@ -1100,6 +1144,7 @@ function clearHeldPairing(): void {
   if (heldPairing === null) return;
   clearTimeout(heldPairing.timer);
   heldPairing = null;
+  if (NOMIX_BRAND) setConfirmationBadge("");
 }
 
 function decidePairing(confirmationId: string, confirm: boolean): void {
@@ -1121,6 +1166,7 @@ function decidePairing(confirmationId: string, confirm: boolean): void {
     serviceOrigin: pending.offer.serviceOrigin,
   };
   confirmedPairing = confirmation;
+  if (CONFIRM_EVERY_NEW_PAIRING) confirmedOffer = pending.offer;
   hostingStopRequested = false;
   void schedulePairing(pending.offer, ++hostingStopRequest).then(
     (reply) => {
@@ -1242,7 +1288,16 @@ async function pairDevice(
     try {
       claim = await pairingClaims.next(targetOffer, async (serviceOrigin) => {
         if (__UNDERSTUDY_STORE__) await storeRuntimeGate.wait();
-        return profileClient.pairingCredential(serviceOrigin);
+        if (!CONFIRM_EVERY_NEW_PAIRING) return profileClient.pairingCredential(serviceOrigin);
+        // The service ties a claim to the current workspace only through the old
+        // credential, which a revocation can remove after the offer was admitted.
+        const credential = await profileClient.pairingCredential(serviceOrigin);
+        const confirmed =
+          targetOffer !== null &&
+          confirmedOffer !== null &&
+          samePairingOffer(confirmedOffer, targetOffer);
+        if (credential === undefined && !confirmed) throw new UnconfirmedPairingError();
+        return credential;
       });
       if (claim === null) return { ok: false };
       if (!(await pairingClaims.markDispatched(claim))) {
@@ -1296,6 +1351,12 @@ async function pairDevice(
         throw new Error("pairing intent changed before durable completion");
       }
     } catch (cause) {
+      if (CONFIRM_EVERY_NEW_PAIRING && cause instanceof UnconfirmedPairingError) {
+        await pairingClaims.cancel();
+        refusedOffer = targetOffer;
+        if (request === hostingStopRequest) pairingState = undefined;
+        return { ok: false };
+      }
       let advance = false;
       if (claim !== null) {
         if (cause instanceof PairingError && cause.status === 404) {
@@ -1345,7 +1406,9 @@ function reportPairingFailure(cause: unknown, request: number): void {
     message:
       cause instanceof PairingError
         ? cause.message
-        : "Pairing failed. Send a fresh dashboard offer and try again.",
+        : NOMIX_BRAND
+          ? "The browser could not be paired. Create a new pairing link and try again."
+          : "Pairing failed. Send a fresh dashboard offer and try again.",
   };
   log(`pairing failed: ${errorMessage(cause)}`, "error");
   broadcastState();

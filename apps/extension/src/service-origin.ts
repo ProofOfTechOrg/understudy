@@ -1,4 +1,5 @@
 import deploymentTargets from "../../../deployment-targets.json";
+import { NOMIX_BRAND } from "./brand";
 
 export const SERVICE_ORIGIN =
   typeof __UNDERSTUDY_SERVICE_ORIGIN__ === "string"
@@ -6,7 +7,7 @@ export const SERVICE_ORIGIN =
     : deploymentTargets.production.origin;
 
 export const SERVICE_ORIGINS: readonly string[] =
-  typeof __UNDERSTUDY_STORE__ === "undefined" || __UNDERSTUDY_STORE__
+  !NOMIX_BRAND && (typeof __UNDERSTUDY_STORE__ === "undefined" || __UNDERSTUDY_STORE__)
     ? [SERVICE_ORIGIN, ...deploymentTargets.production.additionalServiceOrigins]
     : [SERVICE_ORIGIN];
 

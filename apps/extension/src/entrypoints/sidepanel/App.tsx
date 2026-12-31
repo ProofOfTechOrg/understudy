@@ -15,7 +15,7 @@ const SUPPORT_URL = "https://github.com/ProofOfTechOrg/understudy/issues";
 const RECONNECT_DELAY_MS = 500;
 
 type StateSnapshot = Extract<SwMsg, { type: "state" }>;
-type HostStatus =
+export type HostStatus =
   | "Not paired"
   | "Connecting"
   | "Connected"
@@ -249,7 +249,7 @@ const BLOCK_REASON_COPY: Record<ProfileBlockReason, string> = {
     "This browser’s pairing was revoked in the dashboard. Pair again with a fresh offer.",
 };
 
-function deriveHostStatus(state: StateSnapshot | null): HostStatus {
+export function deriveHostStatus(state: StateSnapshot | null): HostStatus {
   if (state === null || state.profileConfig === null) return "Not paired";
   if (
     state.profileStatusReason !== undefined ||
@@ -550,7 +550,7 @@ function AttendedControls({
   );
 }
 
-function LogBook({ logs }: { logs: LogEntry[] }): ReactElement {
+export function LogBook({ logs }: { logs: LogEntry[] }): ReactElement {
   return (
     <details className="troubleshooting">
       <summary>

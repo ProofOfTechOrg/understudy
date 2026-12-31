@@ -1,0 +1,12 @@
+{
+  "name": "Nomix Agent",
+  "description": "Pair this Chrome profile with Nomix so the browser checks your team starts can run on the sites your organization allows.",
+  "actionTitle": "Open Nomix Agent",
+  "homepageUrl": "https://nomixhq.com",
+  "pairingPageUrl": "https://app.nomixhq.com/mvp/browser-profiles",
+  "privacyUrl": "https://nomixhq.com/nomix-agent/privacy/",
+  "supportUrl": "mailto:hello@nomixhq.com",
+  "serviceOrigin": "https://browser.nomixhq.com",
+  "artifactName": "nomixagent",
+  "extensionId": null
+}
