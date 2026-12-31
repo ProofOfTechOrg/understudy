@@ -13,11 +13,13 @@ extension-owned unattended windows through `chrome.debugger` CDP.
 | `RUNBOOK.md` | Human-run M2 end-to-end verification steps | Verifying a real Chromium tab end-to-end |
 | `package.json` | Scripts (`dev`, build/store packaging, typecheck, unit/E2E tests, stub), deps | Adding a dep, changing a script |
 | `wxt.config.ts` | WXT config: `srcDir`, React module, `@understudy/protocol` source alias, manifest (`minimum_chrome_version`, permissions) | Changing manifest permissions, resolving protocol from source vs dist |
+| `brands/nomix/` | Nomix brand: values (`brand.json`), logo, icons and their renderer, static files | Changing a name, link, origin or icon of Nomix Agent |
+| `WEBSTORE.nomix.md` | Nomix Agent store listing, build and release steps | Submitting or releasing Nomix Agent |
 | `tsconfig.json` | TS project config (extends WXT-generated `.wxt/tsconfig.json`) | Adjusting compiler options |
 | `scripts/stub-server.mjs` | Throwaway M2 WS peer: validates every Event with real protocol schemas, sends Commands from stdin | Driving/debugging the extension over the real WS wire |
 | `scripts/e2e.mjs` | Local-Chrome store-build test for semantic capture, frame/shadow traversal, ref fencing, and worker-eviction recovery | Changing semantic discovery, service-worker restart behavior, or the store manifest |
 | `scripts/store-release.mjs` | Published store-artifact recorder and normalized-content deployment gate | Building, submitting, recording, or promoting a store release |
-| `scripts/verify-build-target.mjs` | Staging manifest authority and pinned-ID verifier | Changing staging mode, origin, permissions, or key |
+| `scripts/verify-build-target.mjs` | Staging manifest and pinned-ID verifier; Nomix manifest and bundle verifier | Changing staging mode, the Nomix brand, origin, permissions, or key |
 | `src/events.ts` | `errorMessage`, `actionError`: shared error-to-`action_result` helpers | Adding an executor that can fail |
 | `src/tabs.ts` | `controlledTabInfo`: scoped CDP URL/title plus non-sensitive tab state for one controlled tab | Changing tab metadata reported to the backend |
 | `src/messaging.ts` | `PanelMsg`/`SwMsg` discriminated unions for the sidepanel↔service-worker `Port` | Changing panel/background message shapes |
@@ -61,9 +63,11 @@ extension-owned unattended windows through `chrome.debugger` CDP.
 | `src/core/write-journal.ts` | Durable write handshake state and scrubbed action results | Changing crash/retry semantics for writes |
 | `src/core/dedupe.ts` | `WriteDedupe`: `claim()` (execute / replay a completed write / drop an in-flight duplicate) + `remember`/`release`/`clear`; idempotent-retry contract, storage.session-mirrored, cap 100 | Changing write replay/dedupe/in-flight behavior |
 | `src/core/dedupe.test.ts` | Unit tests for `WriteDedupe` (claim decisions, concurrent-claim atomicity, in-flight drop, cap, eviction survival, clear-on-session-change) | Verifying dedupe behavior |
+| `src/brand.ts` | `NOMIX_BRAND`: compile-time brand switch | Making behavior differ between the brands |
 | `src/service-origin.ts` | Build-target-specific service origin validation shared by background and pairing flows | Changing local, staging, or production service authority |
 | `src/entrypoints/background.ts` | MV3 service worker: attended and hosted WS lifecycle, external pairing, CDP ownership, write journal, wake reconciliation, alarm keepalive, and panel host | Debugging eviction/reconnect, attach/detach, pairing, or panel messaging |
 | `src/entrypoints/sidepanel/index.html` | Sidepanel HTML entry | Changing the sidepanel document shell |
 | `src/entrypoints/sidepanel/main.tsx` | React root mount for the sidepanel | Changing sidepanel bootstrap |
 | `src/entrypoints/sidepanel/App.tsx` | Pairing, hosting status, internal attended controls, and `Port` reconnect | Changing sidepanel UI or panel↔SW messaging |
+| `src/entrypoints/sidepanel/nomix/` | Nomix Agent side panel: entry, component, background port, stylesheet, Geist font | Changing the Nomix panel |
 | `src/entrypoints/sidepanel/style.css` | Sidepanel styling | Changing sidepanel appearance |

@@ -72,9 +72,14 @@ function priorClaim(serviceOrigin: string) {
   };
 }
 
+function useNomixBrand(): void {
+  vi.stubGlobal("__NOMIX_BRAND__", true);
+  vi.stubGlobal("__UNDERSTUDY_SERVICE_ORIGIN__", SCP);
+}
+
 async function boot(
   local: Record<string, unknown> = {},
-  claimResponse = async (url: string) => Response.json({
+  claimResponse: (url: string, init?: RequestInit) => Promise<Response> = async (url) => Response.json({
     ...persistedProfile(new URL(url).origin),
     deviceCredential: CREDENTIAL,
   }),
@@ -90,6 +95,7 @@ async function boot(
   };
   const connect = vi.fn<(listener: (port: typeof panel) => void) => void>();
   const unusedEvent = { addListener: vi.fn() };
+  const setBadgeText = vi.fn<(details: { text: string }) => Promise<void>>(async () => {});
   vi.stubGlobal("browser", {
     storage: { local: localArea, session: storageArea({}) },
     alarms: { onAlarm: unusedEvent, create: vi.fn(async () => {}) },
@@ -97,6 +103,7 @@ async function boot(
     tabs: { onCreated: unusedEvent },
     runtime: { onConnect: { addListener: connect }, onMessageExternal: { addListener: external } },
     sidePanel: { setPanelBehavior: vi.fn(async () => {}) },
+    action: { setBadgeText, setBadgeBackgroundColor: vi.fn(async () => {}) },
   });
   const fetchClaim = vi.fn(claimResponse);
   vi.stubGlobal("fetch", fetchClaim);
@@ -127,6 +134,7 @@ async function boot(
       type: "understudy_pair_status",
       confirmationId,
     }),
+    badge: () => setBadgeText.mock.calls.at(-1)?.[0].text,
     state: () => panel.postMessage.mock.calls
       .map(([message]) => message)
       .filter((message): message is StateMsg => message.type === "state")
@@ -397,4 +405,214 @@ describe("external pairing and side-panel consent", () => {
       active: { serviceOrigin: SCP, offer: OFFER, phase: "dispatched" },
     });
   });
+});
+
+describe("external pairing under the Nomix brand", () => {
+  beforeEach(useNomixBrand);
+
+  it.each(["unpaired", "revoked"] as const)(
+    "pairs an %s profile only after the panel confirms",
+    async (kind) => {
+      // #given
+      if (kind === "revoked") {
+        profile.publicConfig.mockReturnValue(persistedProfile(SCP));
+        profile.blockedReason.mockReturnValue("credential_revoked");
+      }
+      const browser = await boot();
+
+      // #when
+      const id = pendingId(await browser.offer(SCP, Date.now() + 60_000));
+
+      // #then
+      expect(browser.fetchClaim).not.toHaveBeenCalled();
+      browser.sendPanel({ type: "confirmPairing", confirmationId: id });
+      await vi.waitFor(async () =>
+        expect(await browser.status(SCP, id)).toEqual({ ok: true }),
+      );
+      expect(browser.fetchClaim).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("renews an active Nomix pairing without a question", async () => {
+    // #given
+    profile.publicConfig.mockReturnValue(persistedProfile(SCP));
+    profile.pairingCredential.mockResolvedValue(CREDENTIAL);
+    const browser = await boot();
+
+    // #when
+    const reply = await browser.offer(SCP, Date.now() + 60_000);
+
+    // #then
+    expect(reply).toEqual({ ok: true });
+    expect(browser.state()?.pairingConfirmation).toBeUndefined();
+    expect(JSON.parse(String(browser.fetchClaim.mock.calls[0]?.[1]?.body))).toMatchObject({
+      previousCredential: CREDENTIAL,
+    });
+  });
+
+  it.each([
+    ["the block reason and the missing credential", "credential_revoked"],
+    ["the missing credential alone", null],
+  ] as const)("asks when a revocation before the claim shows in %s", async (_signal, reason) => {
+    // #given
+    profile.publicConfig.mockReturnValue(persistedProfile(SCP));
+    profile.pairingCredential.mockImplementation(async () => {
+      profile.blockedReason.mockReturnValue(reason);
+      return undefined;
+    });
+    const browser = await boot();
+
+    // #when
+    const id = pendingId(await browser.offer(SCP, Date.now() + 60_000));
+
+    // #then
+    expect(browser.fetchClaim).not.toHaveBeenCalled();
+    expect(browser.local[PAIRING_CLAIM_KEY]).toBeUndefined();
+    browser.sendPanel({ type: "confirmPairing", confirmationId: id });
+    await vi.waitFor(async () =>
+      expect(await browser.status(SCP, id)).toEqual({ ok: true }),
+    );
+  });
+
+  it("does not take the confirmation of one offer for another", async () => {
+    // #given
+    const browser = await boot();
+    const id = pendingId(await browser.offer(SCP, Date.now() + 60_000));
+    browser.sendPanel({ type: "confirmPairing", confirmationId: id });
+    await vi.waitFor(async () =>
+      expect(await browser.status(SCP, id)).toEqual({ ok: true }),
+    );
+    profile.publicConfig.mockReturnValue(persistedProfile(SCP));
+
+    // #when
+    const reply = await browser.offer(SCP, Date.now() + 60_000, "E".repeat(43));
+
+    // #then
+    pendingId(reply);
+    expect(browser.fetchClaim).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an offer confirmed while an earlier offer is refused", async () => {
+    // #given
+    profile.publicConfig.mockReturnValue(persistedProfile(SCP));
+    let resolveCredential!: (credential: string | undefined) => void;
+    profile.pairingCredential.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveCredential = resolve;
+    }));
+    const browser = await boot();
+    const refused = browser.offer(SCP, Date.now() + 60_000);
+    await vi.waitFor(() => expect(profile.pairingCredential).toHaveBeenCalledOnce());
+    profile.blockedReason.mockReturnValue("credential_revoked");
+    const confirmed = "E".repeat(43);
+    const id = pendingId(await browser.offer(SCP, Date.now() + 60_000, confirmed));
+
+    // #when
+    browser.sendPanel({ type: "confirmPairing", confirmationId: id });
+    resolveCredential(undefined);
+
+    // #then
+    await vi.waitFor(async () =>
+      expect(await browser.status(SCP, id)).toEqual({ ok: true }),
+    );
+    pendingId(await refused);
+    expect(
+      browser.fetchClaim.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).offer),
+    ).toEqual([confirmed]);
+  });
+
+  it("ends the panel's pairing progress when a refused offer cannot ask", async () => {
+    // #given
+    profile.publicConfig.mockReturnValue(persistedProfile(SCP));
+    const browser = await boot();
+
+    // #when
+    const reply = await browser.offer(SCP);
+
+    // #then
+    expect(reply).toEqual({ status: "expiry_required" });
+    expect(browser.state()?.pairing).toBeUndefined();
+  });
+
+  it("drops both offers when a different one arrives during the question", async () => {
+    // #given
+    const browser = await boot();
+    const deadline = Date.now() + 60_000;
+    const id = pendingId(await browser.offer(SCP, deadline));
+
+    // #when
+    const reply = await browser.offer(SCP, deadline, "E".repeat(43));
+
+    // #then
+    expect(reply).toEqual({ ok: false });
+    expect(browser.state()?.pairingConfirmation).toBeUndefined();
+    expect(browser.state()?.pairing?.phase).toBe("error");
+    expect(browser.badge()).toBe("");
+    browser.sendPanel({ type: "confirmPairing", confirmationId: id });
+    expect(await browser.status(SCP, id)).toEqual({ ok: false });
+    expect(browser.fetchClaim).not.toHaveBeenCalled();
+    expect(pendingId(await browser.offer(SCP, deadline))).not.toBe(id);
+  });
+
+  it("keeps the question when the same offer arrives again", async () => {
+    // #given
+    const browser = await boot();
+    const deadline = Date.now() + 60_000;
+    const id = pendingId(await browser.offer(SCP, deadline));
+
+    // #when
+    const repeatedId = pendingId(await browser.offer(SCP, deadline));
+
+    // #then
+    expect(repeatedId).toBe(id);
+    expect(browser.state()?.pairingConfirmation?.id).toBe(id);
+    expect(browser.state()?.pairing).toBeUndefined();
+    expect(browser.badge()).toBe("1");
+  });
+
+  it("drops an unconfirmed claim without a credential during worker recovery", async () => {
+    // #given
+    const claim = priorClaim(SCP);
+    const browser = await boot({
+      [PAIRING_CLAIM_KEY]: { ...claim, active: { ...claim.active, phase: "preparing" } },
+    });
+
+    // #when
+    await vi.waitFor(() => expect(browser.local[PAIRING_CLAIM_KEY]).toBeUndefined());
+
+    // #then
+    expect(browser.fetchClaim).not.toHaveBeenCalled();
+  });
+
+  it("refuses an offer from the Understudy service", async () => {
+    // #given
+    const browser = await boot();
+
+    // #when
+    const reply = await browser.offer(UNDERSTUDY, Date.now() + 60_000);
+
+    // #then
+    expect(reply).toEqual({ ok: false });
+  });
+
+  it.each(["confirm", "cancel", "expire"] as const)(
+    "marks the toolbar icon while a confirmation waits, until %s",
+    async (action) => {
+      // #given
+      const browser = await boot();
+      const id = pendingId(await browser.offer(SCP, Date.now() + 1_000));
+      expect(browser.badge()).toBe("1");
+
+      // #when
+      if (action === "expire") await vi.advanceTimersByTimeAsync(1_000);
+      else {
+        browser.sendPanel({
+          type: action === "confirm" ? "confirmPairing" : "cancelPairing",
+          confirmationId: id,
+        });
+      }
+
+      // #then
+      expect(browser.badge()).toBe("");
+    },
+  );
 });

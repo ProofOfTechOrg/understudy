@@ -71,6 +71,17 @@ Expect `master`’s Deploy run to fail at `verify:store-release` until you promo
 
 Do not use WXT development mode for release acceptance.
 
+## Load the Nomix build
+
+1. Build with `pnpm --filter @understudy/extension build:nomix`, then run
+   `pnpm --filter @understudy/extension verify:nomix-build`.
+2. Load `apps/extension/.output/nomix-chrome-mv3-store/` as in the previous section.
+3. Open a Nomix pairing link in an unpaired profile. The toolbar icon must show
+   `1` and the side panel must ask before the browser pairs. The badge must clear
+   on **Confirm pairing**, on **Cancel**, and when the link expires. A different
+   link opened while the question waits must remove the question and the badge.
+4. Revoke the profile in Nomix and open a new link. The panel must ask again.
+
 ## Verify staging pairing
 
 Use the pinned staging build to test hosted changes before store submission:

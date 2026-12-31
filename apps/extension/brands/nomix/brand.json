@@ -1,0 +1,12 @@
+{
+  "name": "Nomix Agent",
+  "description": "Runs Nomix browser checks for your team's cases in its own window in this Chrome profile, also when nobody is at the computer.",
+  "actionTitle": "Open Nomix Agent",
+  "homepageUrl": "https://nomixhq.com",
+  "pairingPageUrl": "https://app.nomixhq.com/mvp/browser-profiles",
+  "privacyUrl": "https://nomixhq.com/nomix-agent/privacy/",
+  "supportUrl": "mailto:hello@nomixhq.com",
+  "serviceOrigin": "https://browser.nomixhq.com",
+  "artifactName": "nomixagent",
+  "extensionId": "oonomgaeakdoohdeddbdmpbmlppfphfa"
+}

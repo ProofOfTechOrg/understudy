@@ -11,6 +11,7 @@ import {
   readBoundedJson,
   withRequestDeadline,
 } from "./request-deadline";
+import { NOMIX_BRAND } from "../brand";
 import { SERVICE_ORIGIN, isServiceOrigin } from "../service-origin";
 
 export const DEFAULT_SERVICE_ORIGIN = SERVICE_ORIGIN;
@@ -114,7 +115,9 @@ export class PairingClaimCoordinator {
         ...stored,
         active: {
           ...stored.active,
-          previousCredential: await getCurrentCredential(stored.active.serviceOrigin),
+          previousCredential: await (NOMIX_BRAND
+            ? credentialOrRefusal(this.storage, getCurrentCredential, stored.active.serviceOrigin)
+            : getCurrentCredential(stored.active.serviceOrigin)),
           phase: "ready",
         },
       };
@@ -224,6 +227,26 @@ export class PairingClaimCoordinator {
       () => undefined,
     );
     return result;
+  }
+}
+
+/** The claim would enrol a new device, and nobody confirmed that. */
+export class UnconfirmedPairingError extends Error {}
+
+/**
+ * Removes a refused claim. The caller holds the coordinator's queue, so the
+ * stored claim is still the refused one and not a newer, confirmed offer.
+ */
+async function credentialOrRefusal(
+  storage: PairingClaimStorage,
+  getCurrentCredential: (serviceOrigin: string) => Promise<string | undefined>,
+  serviceOrigin: string,
+): Promise<string | undefined> {
+  try {
+    return await getCurrentCredential(serviceOrigin);
+  } catch (cause) {
+    if (cause instanceof UnconfirmedPairingError) await storage.remove(PAIRING_CLAIM_KEY);
+    throw cause;
   }
 }
 
@@ -470,7 +493,11 @@ export async function redeemPairingOffer(
   claimId: string = createPairingClaimId(),
 ): Promise<PairingResult> {
   if (!/^[A-Za-z0-9_-]{43}$/.test(offer)) {
-    throw new PairingError("The dashboard sent an invalid pairing offer. Generate a new one.");
+    throw new PairingError(
+      NOMIX_BRAND
+        ? "This pairing link is not valid. Create a new one."
+        : "The dashboard sent an invalid pairing offer. Generate a new one.",
+    );
   }
   if (
     previousCredential !== undefined &&
@@ -506,7 +533,9 @@ export async function redeemPairingOffer(
   }
   if (response.status === 404) {
     throw new PairingError(
-      "That offer is invalid or has expired. Generate a fresh one in the dashboard.",
+      NOMIX_BRAND
+        ? "This pairing link is not valid or has expired. Create a new one."
+        : "That offer is invalid or has expired. Generate a fresh one in the dashboard.",
       404,
     );
   }

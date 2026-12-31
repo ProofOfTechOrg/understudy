@@ -2,6 +2,8 @@
 
 # Submit Understudy 0.2.0 to the Chrome Web Store
 
+The Nomix brand has [its own listing and steps](WEBSTORE.nomix.md).
+
 Build and inspect the store artifact before upload:
 
 ```bash
