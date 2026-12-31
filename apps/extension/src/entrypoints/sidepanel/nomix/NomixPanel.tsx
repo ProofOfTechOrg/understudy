@@ -18,7 +18,7 @@ const STATUS_TONE: Record<HostStatus, Tone> = {
 const STATUS_COPY: Record<HostStatus, string> = {
   "Not paired": "Nomix cannot use this browser until you pair it.",
   Connecting: "This browser is paired and is connecting to Nomix.",
-  Connected: "Ready for the browser checks your team starts in Nomix.",
+  Connected: "Ready for browser checks. Your team or Nomix can start them for your team’s cases, also when nobody is at the computer.",
   Paused: "Browser checks are paused. Open a new pairing link to resume them.",
   "Needs attention": "Nomix could not authorize this browser. Pair it again.",
 };
@@ -153,8 +153,8 @@ function ConfirmationCard({
         Pair this browser with Nomix?
       </h2>
       <p>
-        <strong>{confirmation.serviceHost}</strong> will be able to open and control its own tabs
-        in this Chrome profile.
+        <strong>{confirmation.serviceHost}</strong> will be able to open and control its own
+        window in this Chrome profile.
         {confirmation.replacesHost === null
           ? null
           : " This replaces the pairing this browser has now."}

@@ -115,7 +115,9 @@ export class PairingClaimCoordinator {
         ...stored,
         active: {
           ...stored.active,
-          previousCredential: await getCurrentCredential(stored.active.serviceOrigin),
+          previousCredential: await (NOMIX_BRAND
+            ? credentialOrRefusal(this.storage, getCurrentCredential, stored.active.serviceOrigin)
+            : getCurrentCredential(stored.active.serviceOrigin)),
           phase: "ready",
         },
       };
@@ -225,6 +227,26 @@ export class PairingClaimCoordinator {
       () => undefined,
     );
     return result;
+  }
+}
+
+/** The claim would enrol a new device, and nobody confirmed that. */
+export class UnconfirmedPairingError extends Error {}
+
+/**
+ * Removes a refused claim. The caller holds the coordinator's queue, so the
+ * stored claim is still the refused one and not a newer, confirmed offer.
+ */
+async function credentialOrRefusal(
+  storage: PairingClaimStorage,
+  getCurrentCredential: (serviceOrigin: string) => Promise<string | undefined>,
+  serviceOrigin: string,
+): Promise<string | undefined> {
+  try {
+    return await getCurrentCredential(serviceOrigin);
+  } catch (cause) {
+    if (cause instanceof UnconfirmedPairingError) await storage.remove(PAIRING_CLAIM_KEY);
+    throw cause;
   }
 }
 

@@ -97,6 +97,14 @@ describe("Nomix store release gate", () => {
       { externally_connectable: { matches: storeManifest().host_permissions } },
       /network origins/,
     ],
+    ["permission", { permissions: [...nomixManifest().permissions, "tabs"] }, /permissions/],
+    ["permission list", { permissions: ["debugger", "storage", "alarms"] }, /permissions/],
+    ["manifest key", { optional_host_permissions: ["https://*/*"] }, /keys/],
+    [
+      "external connection",
+      { externally_connectable: { ...nomixManifest().externally_connectable, ids: ["*"] } },
+      /external connections/,
+    ],
   ])("refuses a Nomix manifest with a wrong %s", (_field, change, message) => {
     expect(() =>
       validateStoreManifest({ ...nomixManifest(), ...change }, "0.2.0", false, "nomix"),
@@ -104,7 +112,7 @@ describe("Nomix store release gate", () => {
   });
 
   it("refuses the Understudy item's release record", () => {
-    expect(() => validateRelease(releaseMarker(), false, "nomix")).toThrow();
+    expect(() => validateRelease(releaseMarker(), false, "nomix")).toThrow(/identity/);
   });
 
   it.each([
@@ -117,9 +125,25 @@ describe("Nomix store release gate", () => {
     await expect(assertNomixBundle(root)).rejects.toThrow(message);
   });
 
-  it("accepts the wire names and the licence notices", async () => {
+  it.each([
+    ["no service", 'connect("/v1")'],
+    ["another service", 'fetch("https://example.com/v1")'],
+    [
+      "a second service",
+      'fetch("https://browser.nomixhq.com/v1"); new WebSocket("wss://example.com/v1")',
+    ],
+  ])("refuses a worker that names %s", async (_case, content) => {
     const root = await temporaryDirectory();
-    await writeFile(join(root, "background.js"), 'type === "understudy_pair_offer"');
+    await writeFile(join(root, "background.js"), content);
+    await expect(assertNomixBundle(root)).rejects.toThrow(/origin alone/);
+  });
+
+  it("accepts the wire names, library references and the licence notices", async () => {
+    const root = await temporaryDirectory();
+    await writeFile(
+      join(root, "background.js"),
+      'type === "understudy_pair_offer"; "https://browser.nomixhq.com"; "https://json-schema.org/draft"',
+    );
     await writeFile(join(root, "THIRD_PARTY_NOTICES.txt"), "Understudy adapts portions");
     await expect(assertNomixBundle(root)).resolves.toBeUndefined();
   });
@@ -146,7 +170,15 @@ function storeManifest() {
 
 function nomixManifest() {
   return {
+    manifest_version: 3,
     name: "Nomix Agent",
+    description: "Runs browser checks.",
+    icons: { 128: "icon-128.png" },
+    minimum_chrome_version: "125",
+    permissions: ["debugger", "storage", "alarms", "sidePanel"],
+    action: { default_title: "Open Nomix Agent" },
+    background: { type: "module", service_worker: "background.js" },
+    side_panel: { default_path: "sidepanel.html" },
     version: "0.2.0",
     homepage_url: "https://nomixhq.com",
     host_permissions: ["https://browser.nomixhq.com/*"],

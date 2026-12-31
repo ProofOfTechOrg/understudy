@@ -32,6 +32,7 @@ import {
   type PairingOffer,
   redeemPairingOffer,
   samePairingOffer,
+  UnconfirmedPairingError,
 } from "../core/pairing-client";
 import { ReconnectingWs } from "../core/ws-client";
 import { deleteObsoleteDatabase } from "../core/delete-obsolete-database";
@@ -1044,9 +1045,6 @@ function onExternalMessage(
  */
 const CONFIRM_EVERY_NEW_PAIRING = NOMIX_BRAND;
 
-/** The claim would enrol a new device, and nobody confirmed that. */
-class UnconfirmedPairingError extends Error {}
-
 async function receivePairingOffer(
   offer: PairingOffer,
   expiresAt: number | undefined,
@@ -1071,6 +1069,17 @@ async function receivePairingOffer(
     return pending.expiresAt > now
       ? { status: "confirmation_pending", confirmationId: pending.id }
       : { ok: false };
+  }
+  if (NOMIX_BRAND && pending !== null && pending.expiresAt > now) {
+    // Both offers would show the same question, so neither can be the one the
+    // person meant to confirm.
+    clearHeldPairing();
+    pairingState = {
+      phase: "error",
+      message: "Two pairing links were opened. Open your own link again.",
+    };
+    broadcastState();
+    return { ok: false };
   }
   const profile = profileClient.publicConfig();
   const stagedOrigin = profileClient.stagedServiceOrigin();
@@ -1352,9 +1361,11 @@ async function pairDevice(
       }
     } catch (cause) {
       if (CONFIRM_EVERY_NEW_PAIRING && cause instanceof UnconfirmedPairingError) {
-        await pairingClaims.cancel();
         refusedOffer = targetOffer;
-        if (request === hostingStopRequest) pairingState = undefined;
+        if (request === hostingStopRequest) {
+          pairingState = undefined;
+          broadcastState();
+        }
         return { ok: false };
       }
       let advance = false;

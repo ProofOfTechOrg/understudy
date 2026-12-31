@@ -78,7 +78,8 @@ Do not use WXT development mode for release acceptance.
 2. Load `apps/extension/.output/nomix-chrome-mv3-store/` as in the previous section.
 3. Open a Nomix pairing link in an unpaired profile. The toolbar icon must show
    `1` and the side panel must ask before the browser pairs. The badge must clear
-   on **Confirm pairing**, on **Cancel**, and when the link expires.
+   on **Confirm pairing**, on **Cancel**, and when the link expires. A different
+   link opened while the question waits must remove the question and the badge.
 4. Revoke the profile in Nomix and open a new link. The panel must ask again.
 
 ## Verify staging pairing

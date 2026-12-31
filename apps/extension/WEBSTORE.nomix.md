@@ -24,10 +24,9 @@ version changes the Understudy store build, so follow
 
 ## Record the item and the release
 
-1. Upload the ZIP as a draft. Copy the item ID from the store into `extensionId`
-   in `brand.json` and commit it. The ID is not part of the bundle, so the
-   uploaded contents stay the same.
-2. Submit the ZIP built from a clean `dev` commit that contains the ID.
+1. Check that `extensionId` in `brand.json` is the item ID the store shows. The
+   ID is not part of the bundle.
+2. Upload and submit the ZIP built from a clean `dev` commit.
 3. After the store reports the item as published, return to that commit, build
    the ZIP again, and record it:
 
@@ -54,18 +53,20 @@ THIS IS A WHITE LABEL ENTERPRISE EXTENSION FOR NOMIX.
 
 This extension is unlisted. Nomix gives it directly to its business customers, and it is of no use without a Nomix workspace.
 
-Nomix Agent pairs a Chrome profile with Nomix. When a member of your team starts a browser check in Nomix, the extension opens its own tab and operates the pages that the check opens, on the website addresses your organization allows.
+Nomix Agent pairs a Chrome profile with Nomix. Nomix then runs browser checks for your team's cases in that profile. A member of your team starts a check, or Nomix starts it for a case. Checks also run unattended, when nobody is at the computer. For a check, the extension opens its own window and operates the pages in it, on the website addresses Nomix allows for the check.
 
-The extension connects to one service only: browser.nomixhq.com. The pages it operates are the websites your team's checks open.
+The extension itself connects to one service only: browser.nomixhq.com. The pages it operates are the websites the checks open.
 
 How to use it:
 1. In Nomix, create a pairing link and open it in the Chrome profile you want to pair.
 2. Click the Nomix Agent icon in the toolbar and confirm the pairing in the side panel. Confirm only if you or your Nomix administrator created the link just now.
-3. The side panel then shows the connection, the number of tabs in use, and a log. "Stop browser checks" ends all checks in this browser at once.
+3. The side panel then shows the connection, the number of tabs in use in its windows, and a log. "Stop browser checks" ends all checks in this browser at once.
 
-For a check, the extension can read the address, title, visible content and structure of the tabs it opened, take screenshots of them, and click and type in them. It sends this to Nomix for the check. It leaves out the values typed into form fields when it describes a page.
+During a check, or a test of whether the profile is signed in to a connected service, the extension can read the address, title, text and structure of the pages in its own window, take screenshots of them, scroll, click and type in them, and answer their pop-up messages. It can also request data from the website that is open, with the profile's sign-in to that website, and return the answer. Where Nomix's rules for the website allow it, such a request can also send data to the website. The extension sends what it reads, the screenshots and the answers to Nomix.
 
-Use a separate Chrome profile for the checks. The tabs of a check share the cookies and sign-ins of the profile they run in. Chrome shows its debugger banner while a check runs.
+Text shown or typed on a page can be included in what the extension sends, and so can personal information that the page shows.
+
+Use a separate Chrome profile for the checks. The windows of the checks share the cookies and sign-ins of the profile they run in. Chrome shows its debugger banner while a check runs.
 ```
 
 Homepage: `https://nomixhq.com`
@@ -77,7 +78,7 @@ Privacy: `https://nomixhq.com/nomix-agent/privacy/`
 Single purpose:
 
 ```text
-THIS IS A WHITE LABEL ENTERPRISE EXTENSION FOR NOMIX. Its single purpose is to run the browser checks that a Nomix customer's team starts: it pairs a Chrome profile with Nomix, connects only to browser.nomixhq.com, and operates the pages those checks open.
+THIS IS A WHITE LABEL ENTERPRISE EXTENSION FOR NOMIX. Its single purpose is to run Nomix browser checks for the cases of a customer's team, started by the team or by Nomix, also unattended. It pairs a Chrome profile with Nomix, itself connects only to browser.nomixhq.com, and operates the pages of the checks in its own window.
 ```
 
 Claim only the store's exception for unlisted enterprise extensions. Do not claim
@@ -86,17 +87,21 @@ the exception for extensions limited to one host: host access is limited to
 
 ## Permissions
 
-- `debugger`: read and operate the pages of the tabs that the extension opened
-  for a check. It attaches to no other tab.
-- `storage`: keep the browser's credential, the allowed website addresses, and
-  the record of the windows the extension opened, so that it can close them after
-  a restart.
+- `debugger`: read and operate the pages in the window that the extension opened
+  for a check, and make such a page request data from its own website. It
+  attaches to no page in another window.
+- `storage`: keep the browser's credential, the allowed website addresses, the
+  state of a pairing, and the record of the windows the extension opened, so that
+  it can close them after a restart. Until Chrome closes, also keep receipts of
+  the commands of a check, so that none runs twice, and pop-up messages that
+  Nomix has not yet confirmed.
 - `alarms`: wake the extension to restore its connection and to close windows
   whose check has ended.
 - `sidePanel`: show and confirm the pairing, show the connection, and stop checks.
 - Host permission `https://browser.nomixhq.com/*`: receive the pairing link's
   offer, exchange it for a credential, and hold the connection that carries the
-  checks. The extension sends requests to no other host.
+  checks. The extension itself connects to no other host. For a check, it can make
+  the open page send requests to that page's own website.
 
 Select **No remote code**: all executable code is in the package. The commands
 the service sends are validated data, not code.

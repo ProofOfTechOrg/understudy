@@ -43,6 +43,29 @@ const BRANDS = {
     artifactName: nomix.artifactName,
   },
 };
+const NOMIX_PERMISSIONS = ["alarms", "debugger", "sidePanel", "storage"];
+const NOMIX_MANIFEST_KEYS = [
+  "action",
+  "background",
+  "description",
+  "externally_connectable",
+  "homepage_url",
+  "host_permissions",
+  "icons",
+  "manifest_version",
+  "minimum_chrome_version",
+  "name",
+  "permissions",
+  "side_panel",
+  "version",
+];
+// Libraries in the worker name these hosts in schema identifiers and messages.
+const REFERENCE_ORIGINS = new Set([
+  "http://json-schema.org",
+  "https://json-schema.org",
+  "https://github.com",
+  "https://wxt.dev",
+]);
 const EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
@@ -125,6 +148,7 @@ export function validateStoreManifest(
   if (manifest.homepage_url !== brand.homepage) {
     throw new Error("store manifest homepage is not production");
   }
+  if (brandName === "nomix") assertNomixAuthority(manifest);
   const hostMatches = JSON.stringify(manifest.host_permissions);
   const externalMatches = JSON.stringify(manifest.externally_connectable?.matches);
   const expectedMatches = JSON.stringify(brand.matches);
@@ -142,8 +166,24 @@ export function validateStoreManifest(
   throw new Error("store manifest network origins do not match the store allowlist");
 }
 
+function assertNomixAuthority(manifest) {
+  if (JSON.stringify(Object.keys(manifest).sort()) !== JSON.stringify(NOMIX_MANIFEST_KEYS)) {
+    throw new Error("Nomix manifest keys do not match the store allowlist");
+  }
+  if (
+    !Array.isArray(manifest.permissions) ||
+    JSON.stringify([...manifest.permissions].sort()) !== JSON.stringify(NOMIX_PERMISSIONS)
+  ) {
+    throw new Error("Nomix manifest permissions do not match the store allowlist");
+  }
+  if (JSON.stringify(Object.keys(manifest.externally_connectable)) !== '["matches"]') {
+    throw new Error("Nomix manifest external connections do not match the store allowlist");
+  }
+}
+
 /**
- * Refuses a Nomix build that can reach Understudy's service or shows its name.
+ * Refuses a Nomix build that shows Understudy's name, or whose worker names a
+ * service other than Nomix's.
  * Message types, storage keys and the licence notices keep the lower-case name
  * or the notice text, which no screen shows.
  */
@@ -161,6 +201,12 @@ export async function assertNomixBundle(directory) {
     ) {
       throw new Error(`Nomix bundle shows the Understudy name in ${path}`);
     }
+  }
+  const worker = await readFile(join(root, "background.js"), "latin1");
+  const services = new Set(worker.match(/\b(?:https?|wss?):\/\/[a-z0-9.-]+(?::\d+)?/gi));
+  for (const origin of REFERENCE_ORIGINS) services.delete(origin);
+  if (services.size !== 1 || !services.has(nomix.serviceOrigin)) {
+    throw new Error("Nomix worker must name the Nomix service origin alone");
   }
 }
 
