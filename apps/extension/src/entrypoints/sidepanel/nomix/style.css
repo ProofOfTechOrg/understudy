@@ -22,6 +22,7 @@
   --blue-700: #1d44b8;
   --blue-200: #b9cdfb;
   --blue-50: #eef3fe;
+  --blue-25: #f5f8ff;
   --ok: #15803d;
   --ok-soft: #ecfdf3;
   --ok-line: #bbf7d0;
@@ -113,8 +114,8 @@ strong {
 .pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 10px;
+  gap: 5px;
+  padding: 4px 10px;
   border: 1px solid;
   border-radius: 999px;
   font-size: 12px;
@@ -145,8 +146,13 @@ strong {
   color: var(--blue);
 }
 
+/* The platform marks work in progress with a turning ring, not a dot. */
 .pill-run::before {
-  background: var(--blue);
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--blue);
+  border-top-color: transparent;
+  animation: spin 1s linear infinite;
 }
 
 .pill-idle {
@@ -174,7 +180,6 @@ strong {
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);
-  box-shadow: var(--shadow);
 }
 
 .card {
@@ -193,8 +198,8 @@ strong {
 }
 
 .confirmation-card {
-  border-color: var(--blue-200);
-  background: var(--blue-50);
+  border: 1.5px solid var(--blue-200);
+  box-shadow: 0 0 0 4px var(--blue-25);
   color: var(--text-2);
   font-size: 13px;
 }
@@ -335,7 +340,8 @@ strong {
 
 .troubleshooting > summary {
   display: flex;
-  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
   padding: 10px 16px;
   border-radius: 12px;
   color: var(--text-2);
@@ -349,11 +355,27 @@ strong {
   display: none;
 }
 
+.troubleshooting > summary::after {
+  width: 6px;
+  height: 6px;
+  margin: -3px 2px 0;
+  border: solid var(--faint);
+  border-width: 0 1.5px 1.5px 0;
+  content: "";
+  transform: rotate(45deg);
+}
+
+.troubleshooting[open] > summary::after {
+  margin-top: 3px;
+  transform: rotate(225deg);
+}
+
 .troubleshooting > summary:hover {
   background: var(--hover);
 }
 
 .log-count {
+  margin-left: auto;
   color: var(--faint);
   font-variant-numeric: tabular-nums;
 }
@@ -406,15 +428,18 @@ strong {
 
 .panel-footer a {
   color: var(--blue);
+  text-decoration: none;
   text-underline-offset: 3px;
 }
 
 .panel-footer a:hover {
   color: var(--blue-700);
+  text-decoration: underline;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .spinner {
+  .spinner,
+  .pill-run::before {
     animation: none;
   }
 }
